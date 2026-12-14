@@ -2,54 +2,30 @@ import { Lexer } from './lexer';
 import { Parser } from './parser';
 import { Evaluator } from './evaluator';
 import type { EvaluatorOptions } from './evaluator';
-import type { ExecutionResult } from '../types';
+import type { ExecutionResult, MemoryState } from '../types';
 import { OCamlError } from './types';
+
+const EMPTY_MEMORY: MemoryState = { stack: [], heap: [], environment: [], typeDefinitions: [] };
 
 export function interpret(source: string, options?: EvaluatorOptions): ExecutionResult {
   const startTime = performance.now();
+  const failed = (line: number, column: number, message: string): ExecutionResult => ({
+    output: '',
+    values: [],
+    errors: [{ line, column, message }],
+    memoryState: EMPTY_MEMORY,
+    executionTimeMs: performance.now() - startTime,
+  });
 
   try {
-    // Tokenize
-    const lexer = new Lexer(source);
-    const tokens = lexer.tokenize();
-
-    // Parse
-    const parser = new Parser(tokens);
-    const ast = parser.parse();
-
-    // Evaluate
-    const evaluator = new Evaluator(options);
-    const result = evaluator.evaluate(ast);
-
-    const executionTimeMs = performance.now() - startTime;
-
-    return {
-      output: result.output,
-      values: result.values,
-      errors: result.errors,
-      memoryState: result.memoryState,
-      executionTimeMs,
-    };
-  } catch (e: any) {
-    const executionTimeMs = performance.now() - startTime;
-
-    if (e instanceof OCamlError) {
-      return {
-        output: '',
-        values: [],
-        errors: [{ line: e.line, column: e.column, message: `${e.kind}: ${e.message}` }],
-        memoryState: { stack: [], heap: [], environment: [], typeDefinitions: [] },
-        executionTimeMs,
-      };
-    }
-
-    return {
-      output: '',
-      values: [],
-      errors: [{ line: 0, column: 0, message: e.message || 'Unknown error' }],
-      memoryState: { stack: [], heap: [], environment: [], typeDefinitions: [] },
-      executionTimeMs,
-    };
+    const tokens = new Lexer(source).tokenize();
+    const program = new Parser(tokens).parse();
+    const result = new Evaluator(options).evaluate(program);
+    return { ...result, executionTimeMs: performance.now() - startTime };
+  } catch (e: unknown) {
+    if (e instanceof OCamlError) return failed(e.line, e.column, `${e.kind}: ${e.message}`);
+    if (e instanceof RangeError) return failed(0, 0, 'Syntax error: this program is nested too deeply to be parsed');
+    return failed(0, 0, e instanceof Error ? e.message : 'Unknown error');
   }
 }
 

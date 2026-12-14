@@ -1,0 +1,8 @@
+let rec fact n = if n <= 1 then 1 else n * fact (n - 1)
+let rec fib n = if n < 2 then n else fib (n - 1) + fib (n - 2)
+let rec gcd a b = if b = 0 then a else gcd b (a mod b)
+let rec pow b e = if e = 0 then 1 else b * pow b (e - 1)
+let () = print_int (fact 10); print_newline ()
+let () = print_int (fib 15); print_newline ()
+let () = print_int (gcd 48 18); print_newline ()
+let () = print_int (pow 2 16); print_newline ()

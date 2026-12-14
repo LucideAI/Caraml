@@ -29,5 +29,21 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Report OCaml conformance
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 22
+        run: node scripts/conformance-report.mjs
       - run: npm run build
       - run: npm audit --omit=dev --audit-level=high
+
+  conformance-oracle:
+    name: Conformance corpus vs. ocaml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Install OCaml
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ocaml
+      - name: Check expected outputs against the reference implementation
+        run: node scripts/conformance-oracle.mjs

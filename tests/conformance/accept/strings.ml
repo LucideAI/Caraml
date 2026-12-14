@@ -1,0 +1,11 @@
+let s = "hello" ^ " " ^ "world"
+let () = print_endline s
+let () = print_int (String.length s); print_newline ()
+let () = print_endline (String.sub s 6 5)
+let () = print_endline (String.uppercase_ascii "abc")
+let () = print_char s.[1]; print_newline ()
+let () = print_char (String.get s 4); print_newline ()
+let () = print_endline (String.make 3 'x')
+let () = print_endline (String.concat ", " ["a"; "b"; "c"])
+let () = print_endline (string_of_int 12 ^ string_of_bool true)
+let () = print_int (int_of_string "41" + 1); print_newline ()

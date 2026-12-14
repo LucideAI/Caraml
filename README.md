@@ -79,6 +79,22 @@ npm run check
 
 The CI matrix validates Node.js 20 and 22 on Linux and Windows.
 
+## OCaml conformance
+
+The browser interpreter is measured against a corpus of small OCaml programs in [`tests/conformance`](tests/conformance). Each valid program comes with the exact output printed by the reference `ocaml` toplevel; each ill-typed program must be reported as an error.
+
+| Corpus | Passing |
+| --- | --- |
+| Valid programs, output identical to `ocaml` | 57 / 64 |
+| Ill-typed programs, reported as errors | 4 / 14 |
+
+```bash
+npm run conformance          # run the corpus and print the score
+npm run conformance:oracle   # check the expected outputs against a local `ocaml`
+```
+
+The cases that do not pass yet are listed, with the reason, in [`known-failures.txt`](tests/conformance/known-failures.txt): functors, labelled arguments, polymorphic variants, lazy values, 63-bit integer overflow, and non-tail recursion deeper than the JavaScript stack. Ill-typed programs are only caught when the faulty code runs, because the interpreter has no static type checker yet. The list is a ratchet: the test suite fails when a listed case starts passing, so it can only shrink.
+
 ## Docker deployment
 
 ```bash

@@ -1,0 +1,13 @@
+let p = (1, "one")
+let () = print_int (fst p); print_endline (snd p)
+let (a, b) = (3, 4)
+let () = print_int (a + b); print_newline ()
+let c, d = 5, 6
+let () = print_int (c * d); print_newline ()
+let swap (x, y) = (y, x)
+let (u, v) = swap (1, 2)
+let () = print_int u; print_int v; print_newline ()
+let ((e, f), g) = ((1, 2), 3)
+let () = print_int (e + f + g); print_newline ()
+let (_, second, _) = (1, 2, 3)
+let () = print_int second; print_newline ()

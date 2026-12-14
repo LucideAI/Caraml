@@ -1,1290 +1,1105 @@
 import {
-  ASTNode, Value, Environment, Pattern,
-  VBool, VFun, VRecFun, VRef, VConstructor, VBuiltin,
-  RuntimeError, MatchFailure, OCamlError,
+  Environment, OCamlError, RuntimeError, NO_LOC, UNIT, NIL, TRUE, FALSE,
+  listFromArray,
 } from './types';
-import type { MemoryState, StackFrame as StackFrameType, VariableInfo } from '../types';
-import { displayValue as standaloneDisplayValue } from './display';
+import type {
+  Expr, TopLevel, Pattern, LetBinding, MatchCase, Loc, TypeDef, TryNode,
+  Value, VFun, VRef, VArray, VHashtbl, VList, VRecord,
+} from './types';
+import type { MemoryState, StackFrame as StackFrameType, VariableInfo, HeapObject } from '../types';
+import { displayValue } from './display';
+import { typeDefBodyToString, typeDefHead, typeDefToString, typeToString } from './format';
+import { installStdlib } from './stdlib';
+import type { Runtime } from './stdlib';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // OCaml Evaluator
 // ═══════════════════════════════════════════════════════════════════════════
 
 export interface EvaluatorOptions {
+  /** Maximum depth of non-tail calls. */
   maxRecursionDepth?: number;
+  maxSteps?: number;
+  maxExecutionTimeMs?: number;
 }
 
-export class Evaluator {
+/** An OCaml exception in flight; `value` is the exception constructor. */
+export class OCamlException extends OCamlError {
+  value: Value;
+  constructor(value: Value, loc: Loc = NO_LOC) {
+    super(displayValue(value), loc.line, loc.column, 'Exception');
+    this.value = value;
+  }
+}
+
+interface Frame { name: string; loc: Loc; env: Environment }
+/** Expression kinds handled by `eval` itself because they have a tail position or are hot. */
+type TailExprKind =
+  | 'literal' | 'unit' | 'var' | 'fun' | 'if' | 'sequence' | 'let' | 'match' | 'try'
+  | 'app' | 'binop' | 'localopen' | 'annot';
+type OtherExpr = Exclude<Expr, { kind: TailExprKind }>;
+type HeapValue = VRef | VArray | VHashtbl;
+/** A line of the toplevel summary: either a bound value or fixed text (types, modules). */
+interface DeclaredValue { name: string; type: string; text: string; value?: Value }
+
+/** Parameter name used by the `function` desugaring; hidden from the memory view. */
+const HIDDEN_NAME = 'function';
+const MAX_HEAP_SHOWN = 500;
+
+const isLetter = (code: number) =>
+  (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || code === 95;
+
+export class Evaluator implements Runtime {
   private env: Environment;
   private output: string[] = [];
-  private callStack: { name: string; line: number; env: Environment }[] = [];
-  private heapObjects: { id: number; type: string; value: string; refCount: number }[] = [];
+  private callStack: Frame[] = [];
+  private heap: HeapValue[] = [];
   private nextHeapId = 1;
-  private typeDefinitions: Map<string, { params: string[]; variants: { name: string; type?: string }[] }> = new Map();
-  private exceptionTypes: Map<string, string | undefined> = new Map();
+  private typeDefs: TypeDef[] = [];
+  /** Constructor name -> position in its type, for `compare`. */
+  private constructorIndex = new Map<string, number>();
+  /** Constructor name -> printed type, e.g. `'a tree`. */
+  private constructorType = new Map<string, string>();
+  private recordTypes: { name: string; fields: string[] }[] = [];
+  /** Operators rebound by the program, which must not take the built-in fast path. */
+  private userOperators = new Set<string>();
+  private stdlib = new Map<string, Value>();
   private stepCount = 0;
-  private maxSteps = 1_000_000;
-  private recursionDepth = 0;
+  private maxSteps: number;
   private maxRecursionDepth: number;
   private startTime = 0;
-  private maxExecutionTimeMs = 10_000; // 10 seconds wall-clock limit
-  private declaredValues: { name: string; type: string; value: string }[] = [];
+  private maxExecutionTimeMs: number;
+  /** Location of the innermost application, to place errors raised by built-ins. */
+  private lastLoc: Loc = NO_LOC;
+  private declaredValues: DeclaredValue[] = [];
 
   constructor(options?: EvaluatorOptions) {
     this.maxRecursionDepth = options?.maxRecursionDepth ?? 5_000;
+    this.maxSteps = options?.maxSteps ?? 50_000_000;
+    this.maxExecutionTimeMs = options?.maxExecutionTimeMs ?? 10_000;
     this.env = new Environment(null, 'global');
-    this.installStdlib();
+    installStdlib(this.env, this);
+    this.stdlib = new Map(this.env.bindings);
+    for (const [name, type] of [['Some', "'a option"], ['None', "'a option"]]) this.constructorType.set(name, type);
+    this.constructorIndex.set('None', 0).set('Some', 1);
   }
 
-  evaluate(nodes: ASTNode[]): { output: string; values: { name: string; type: string; value: string }[]; memoryState: MemoryState; errors: any[] } {
+  evaluate(items: TopLevel[]): {
+    output: string;
+    values: { name: string; type: string; value: string }[];
+    memoryState: MemoryState;
+    errors: { line: number; column: number; message: string }[];
+  } {
     this.output = [];
     this.declaredValues = [];
-    this.heapObjects = [];
-    this.nextHeapId = 1;
-    this.callStack = [{ name: 'toplevel', line: 0, env: this.env }];
+    this.callStack = [];
     this.stepCount = 0;
-    this.recursionDepth = 0;
     this.startTime = Date.now();
 
-    const errors: any[] = [];
+    const errors: { line: number; column: number; message: string }[] = [];
 
-    for (const node of nodes) {
+    for (const item of items) {
       try {
-        const result = this.eval(node, this.env);
-
-        // Record top-level declarations
-        if (node.kind === 'let' || node.kind === 'letrec') {
-          const name = (node as any).name;
-          if (name && name !== '_' && name !== '()') {
-            // For mutable types (ref), we'll update the display at the end
-            this.declaredValues.push({ name, type: '', value: '' });
-          }
-        } else if (node.kind === 'typedecl') {
-          const td = node as any;
-          this.declaredValues.push({ name: td.name, type: 'type', value: this.formatTypeDecl(td) });
-        } else if (node.kind === 'exceptiondecl') {
-          const ed = node as any;
-          this.declaredValues.push({ name: ed.name, type: 'exception', value: ed.type ? `exception ${ed.name} of ${ed.type}` : `exception ${ed.name}` });
-        } else if (node.kind !== 'open') {
-          // Anonymous expression result
-          if (result.tag !== 'unit') {
-            const type = this.inferType(result);
-            const display = this.displayValue(result);
-            this.declaredValues.push({ name: '-', type, value: display });
-          }
-        }
-      } catch (e: any) {
-        if (e instanceof OCamlError) {
-          errors.push({ line: e.line, column: e.column, message: `${e.kind}: ${e.message}` });
-          this.output.push(`${e.kind}: ${e.message}`);
-        } else {
-          errors.push({ line: 0, column: 0, message: e.message || String(e) });
-          this.output.push(`Error: ${e.message || String(e)}`);
-        }
+        this.callStack.length = 0;
+        this.env = this.evalItem(item, this.env, true);
+      } catch (e: unknown) {
+        const error = this.describeError(e);
+        errors.push(error);
+        this.output.push(error.message);
         break;
       }
     }
 
-    // Refresh declared values to get final state (important for refs)
-    const finalValues = this.declaredValues.map(dv => {
-      if (dv.type === 'type' || dv.type === 'exception' || dv.name === '-') return dv;
-      const val = this.env.get(dv.name);
-      if (val) {
-        return { name: dv.name, type: this.inferType(val), value: this.displayValue(val) };
-      }
-      return dv;
-    });
+    // Values are displayed in their final state, so mutations to refs show up.
+    const values = this.declaredValues.map(({ name, type, text, value }) => (
+      value
+        ? { name, type: this.inferType(value), value: displayValue(value) }
+        : { name, type, value: text }
+    ));
 
-    return {
-      output: this.output.join(''),
-      values: finalValues,
-      memoryState: this.getMemoryState(),
-      errors,
-    };
+    return { output: this.output.join(''), values, memoryState: this.getMemoryState(), errors };
   }
 
-  private formatTypeDecl(td: any): string {
-    if (td.variants.length === 0) return `type ${td.name}`;
-    if (td.variants[0].name.startsWith('{')) return `type ${td.name} = ${td.variants[0].name}`;
-    return `type ${td.name} = ${td.variants.map((v: any) => v.type ? `${v.name} of ${v.type}` : v.name).join(' | ')}`;
+  private describeError(e: unknown): { line: number; column: number; message: string } {
+    if (e instanceof OCamlError) {
+      const located = e.line > 0 ? e : this.lastLoc;
+      return { line: located.line, column: located.column, message: `${e.kind}: ${e.message}` };
+    }
+    if (e instanceof RangeError) {
+      return {
+        line: this.lastLoc.line, column: this.lastLoc.column,
+        message: 'Stack overflow: the recursion is too deep (is a base case missing?)',
+      };
+    }
+    return { line: 0, column: 0, message: `Error: ${e instanceof Error ? e.message : String(e)}` };
   }
 
-  // ── Core Evaluation ─────────────────────────────────────────────────────
-  private eval(node: ASTNode, env: Environment): Value {
-    this.stepCount++;
-    if (this.stepCount > this.maxSteps) {
-      throw new RuntimeError('Maximum execution steps exceeded (possible infinite loop)', node.line);
-    }
-    // Check time limit every 1000 steps (avoid calling Date.now too often)
-    if (this.stepCount % 1000 === 0 && Date.now() - this.startTime > this.maxExecutionTimeMs) {
-      throw new RuntimeError(`Execution time limit exceeded (${this.maxExecutionTimeMs / 1000}s)`, node.line);
-    }
-
-    switch (node.kind) {
-      case 'literal': return this.evalLiteral(node);
-      case 'unit': return { tag: 'unit' };
-      case 'var': return this.evalVar(node, env);
-      case 'let': return this.evalLet(node, env);
-      case 'letrec': return this.evalLetRec(node, env);
-      case 'fun': return this.evalFun(node, env);
-      case 'app': return this.evalApp(node, env);
-      case 'binop': return this.evalBinOp(node, env);
-      case 'unary': return this.evalUnary(node, env);
-      case 'if': return this.evalIf(node, env);
-      case 'match': return this.evalMatch(node, env);
-      case 'tuple': return this.evalTuple(node, env);
-      case 'list': return this.evalList(node, env);
-      case 'cons': return this.evalCons(node, env);
-      case 'sequence': return this.evalSequence(node, env);
-      case 'ref': return this.evalRef(node, env);
-      case 'deref': return this.evalDeref(node, env);
-      case 'assign': return this.evalAssign(node, env);
-      case 'constructor': return this.evalConstructor(node, env);
-      case 'typedecl': return this.evalTypeDecl(node); // returns unit
-      case 'exceptiondecl': return this.evalExceptionDecl(node);
-      case 'raise': return this.evalRaise(node, env);
-      case 'trywith': return this.evalTryWith(node, env);
-      case 'begin': return this.eval((node as any).expr, env);
-      case 'record': return this.evalRecord(node, env);
-      case 'fieldaccess': return this.evalFieldAccess(node, env);
-      case 'for': return this.evalFor(node, env);
-      case 'while': return this.evalWhile(node, env);
-      case 'array': return this.evalArray(node, env);
-      case 'arrayaccess': return this.evalArrayAccess(node, env);
-      case 'arrayset': return this.evalArraySet(node, env);
-      case 'open': return { tag: 'unit' };
-      case 'printf': return this.evalPrintf(node, env);
-      default:
-        throw new RuntimeError(`Unknown node kind: ${(node as any).kind}`, (node as any).line);
-    }
+  // ── Runtime services used by the standard library ───────────────────────
+  print(text: string): void {
+    this.output.push(text);
   }
 
-  private evalLiteral(node: any): Value {
-    switch (node.type) {
-      case 'int': return { tag: 'int', value: node.value };
-      case 'float': return { tag: 'float', value: node.value };
-      case 'string': return { tag: 'string', value: node.value };
-      case 'char': return { tag: 'char', value: node.value };
-      case 'bool': return { tag: 'bool', value: node.value };
-      default: return { tag: 'unit' };
-    }
+  raise(name: string, arg?: Value): never {
+    throw new OCamlException({ tag: 'constructor', name, value: arg }, this.lastLoc);
   }
 
-  private evalVar(node: any, env: Environment): Value {
-    if (node.name === '_') return { tag: 'unit' };
-    const val = env.get(node.name);
-    if (val === undefined) {
-      throw new RuntimeError(`Unbound value ${node.name}`, node.line);
-    }
-    return val;
+  fail(message: string): never {
+    throw new RuntimeError(message, this.lastLoc);
   }
 
-  private evalLet(node: any, env: Environment): Value {
-    const bodyVal = node.params.length > 0
-      ? this.makeFun(node.params, node.body, env)
-      : this.eval(node.body, env);
-
-    if (node.inExpr) {
-      const newEnv = env.extend('let');
-      if (node.name !== '()' && node.name !== '_') {
-        newEnv.set(node.name, bodyVal);
-      }
-      return this.eval(node.inExpr, newEnv);
-    }
-
-    // Top-level binding
-    if (node.name === '()') {
-      // let () = expr → evaluate for side effects
-      return bodyVal;
-    }
-    if (node.name !== '_') {
-      env.set(node.name, bodyVal);
-    }
-    return bodyVal;
-  }
-
-  private evalLetRec(node: any, env: Environment): Value {
-    if (node.params.length > 0) {
-      const recFun: VRecFun = { tag: 'recfun', name: node.name, params: node.params, body: node.body, env };
-      if (node.inExpr) {
-        const newEnv = env.extend('letrec');
-        newEnv.set(node.name, recFun);
-        recFun.env = newEnv;
-        return this.eval(node.inExpr, newEnv);
-      }
-      env.set(node.name, recFun);
-      recFun.env = env;
-      return recFun;
-    }
-
-    // Non-function let rec (e.g., let rec x = lazy evaluation — just evaluate normally)
-    const val = this.eval(node.body, env);
-    if (node.inExpr) {
-      const newEnv = env.extend('letrec');
-      newEnv.set(node.name, val);
-      return this.eval(node.inExpr, newEnv);
-    }
-    env.set(node.name, val);
-    return val;
-  }
-
-  private evalFun(node: any, env: Environment): Value {
-    return { tag: 'fun', params: node.params, body: node.body, env };
-  }
-
-  private makeFun(params: Pattern[], body: ASTNode, env: Environment): Value {
-    return { tag: 'fun', params, body, env };
-  }
-
-  private evalApp(node: any, env: Environment): Value {
-    const func = this.eval(node.func, env);
-    const args = node.args.map((a: ASTNode) => this.eval(a, env));
-
-    return this.applyFunction(func, args, node.line);
-  }
-
-  private applyFunction(func: Value, args: Value[], line: number): Value {
-    for (const arg of args) {
-      func = this.applyOne(func, arg, line);
-    }
-    return func;
-  }
-
-  private applyOne(func: Value, arg: Value, line: number): Value {
-    if (func.tag === 'fun') {
-      const newEnv = func.env.extend('fn');
-      this.bindPattern(func.params[0], arg, newEnv, line);
-      if (func.params.length > 1) {
-        return { tag: 'fun', params: func.params.slice(1), body: func.body, env: newEnv };
-      }
-      this.recursionDepth++;
-      if (this.recursionDepth > this.maxRecursionDepth) {
-        throw new RuntimeError(`Maximum recursion depth exceeded (${this.maxRecursionDepth})`, line);
-      }
-      this.callStack.push({ name: 'lambda', line, env: newEnv });
-      const result = this.eval(func.body, newEnv);
-      this.callStack.pop();
-      this.recursionDepth--;
-      return result;
-    }
-
-    if (func.tag === 'recfun') {
-      const newEnv = func.env.extend(func.name);
-      newEnv.set(func.name, func);
-      this.bindPattern(func.params[0], arg, newEnv, line);
-      if (func.params.length > 1) {
-        return { tag: 'fun', params: func.params.slice(1), body: func.body, env: newEnv };
-      }
-      this.recursionDepth++;
-      if (this.recursionDepth > this.maxRecursionDepth) {
-        throw new RuntimeError(`Maximum recursion depth exceeded (${this.maxRecursionDepth})`, line);
-      }
-      this.callStack.push({ name: func.name, line, env: newEnv });
-      const result = this.eval(func.body, newEnv);
-      this.callStack.pop();
-      this.recursionDepth--;
-      return result;
-    }
-
-    if (func.tag === 'builtin') {
-      const applied = [...func.applied, arg];
-      if (applied.length >= func.arity) {
-        return func.fn(applied);
-      }
-      return { ...func, applied };
-    }
-
-    if (func.tag === 'constructor') {
-      return { tag: 'constructor', name: func.name, value: arg };
-    }
-
-    throw new RuntimeError(`Trying to apply a non-function value: ${this.displayValue(func)}`, line);
-  }
-
-  // ── Pattern Matching ────────────────────────────────────────────────────
-  private bindPattern(pat: Pattern, val: Value, env: Environment, line: number): void {
-    if (!this.matchPattern(pat, val, env)) {
-      throw new MatchFailure(line);
-    }
-  }
-
-  private matchPattern(pat: Pattern, val: Value, env: Environment): boolean {
-    switch (pat.kind) {
-      case 'pwild': return true;
-      case 'punit': return val.tag === 'unit';
-      case 'pvar':
-        env.set(pat.name, val);
-        return true;
-      case 'pliteral':
-        if (pat.type === 'int' && val.tag === 'int') return val.value === pat.value;
-        if (pat.type === 'float' && val.tag === 'float') return val.value === pat.value;
-        if (pat.type === 'string' && val.tag === 'string') return val.value === pat.value;
-        if (pat.type === 'char' && val.tag === 'char') return val.value === pat.value;
-        if (pat.type === 'bool' && val.tag === 'bool') return val.value === pat.value;
-        return false;
-      case 'ptuple':
-        if (val.tag !== 'tuple' || val.elements.length !== pat.elements.length) return false;
-        return pat.elements.every((p, i) => this.matchPattern(p, val.elements[i], env));
-      case 'plist':
-        if (val.tag !== 'list') return false;
-        if (val.elements.length !== pat.elements.length) return false;
-        return pat.elements.every((p, i) => this.matchPattern(p, val.elements[i], env));
-      case 'pcons':
-        if (val.tag !== 'list' || val.elements.length === 0) return false;
-        return this.matchPattern(pat.head, val.elements[0], env) &&
-          this.matchPattern(pat.tail, { tag: 'list', elements: val.elements.slice(1) }, env);
-      case 'pconstructor':
-        if (val.tag !== 'constructor') return false;
-        if (val.name !== pat.name) return false;
-        if (pat.arg) {
-          if (val.value === undefined) return false;
-          return this.matchPattern(pat.arg, val.value, env);
-        }
-        return val.value === undefined;
-      case 'por':
-        const envCopy = env.extend();
-        if (this.matchPattern(pat.left, val, envCopy)) {
-          for (const [k, v] of envCopy.bindings) env.set(k, v);
-          return true;
-        }
-        return this.matchPattern(pat.right, val, env);
-      default:
-        return false;
-    }
-  }
-
-  private evalMatch(node: any, env: Environment): Value {
-    const val = this.eval(node.expr, env);
-    for (const c of node.cases) {
-      const matchEnv = env.extend('match');
-      if (this.matchPattern(c.pattern, val, matchEnv)) {
-        if (c.guard) {
-          const guardVal = this.eval(c.guard, matchEnv);
-          if (guardVal.tag !== 'bool' || !guardVal.value) continue;
-        }
-        return this.eval(c.body, matchEnv);
-      }
-    }
-    throw new MatchFailure(node.line);
-  }
-
-  // ── Binary Operations ───────────────────────────────────────────────────
-  private evalBinOp(node: any, env: Environment): Value {
-    const left = this.eval(node.left, env);
-
-    // Short-circuit for logical operators
-    if (node.op === '&&') {
-      if (left.tag === 'bool' && !left.value) return { tag: 'bool', value: false };
-      const right = this.eval(node.right, env);
-      if (right.tag !== 'bool') throw new RuntimeError('Expected bool', node.line);
-      return right;
-    }
-    if (node.op === '||') {
-      if (left.tag === 'bool' && left.value) return { tag: 'bool', value: true };
-      const right = this.eval(node.right, env);
-      if (right.tag !== 'bool') throw new RuntimeError('Expected bool', node.line);
-      return right;
-    }
-
-    const right = this.eval(node.right, env);
-
-    // Integer arithmetic
-    if (node.op === '+' && left.tag === 'int' && right.tag === 'int')
-      return { tag: 'int', value: left.value + right.value };
-    if (node.op === '-' && left.tag === 'int' && right.tag === 'int')
-      return { tag: 'int', value: left.value - right.value };
-    if (node.op === '*' && left.tag === 'int' && right.tag === 'int')
-      return { tag: 'int', value: left.value * right.value };
-    if (node.op === '/' && left.tag === 'int' && right.tag === 'int') {
-      if (right.value === 0) throw new RuntimeError('Division by zero', node.line);
-      return { tag: 'int', value: Math.trunc(left.value / right.value) };
-    }
-    if (node.op === 'mod' && left.tag === 'int' && right.tag === 'int') {
-      if (right.value === 0) throw new RuntimeError('Division by zero', node.line);
-      return { tag: 'int', value: left.value % right.value };
-    }
-
-    // Float arithmetic
-    if (node.op === '+.' && left.tag === 'float' && right.tag === 'float')
-      return { tag: 'float', value: left.value + right.value };
-    if (node.op === '-.' && left.tag === 'float' && right.tag === 'float')
-      return { tag: 'float', value: left.value - right.value };
-    if (node.op === '*.' && left.tag === 'float' && right.tag === 'float')
-      return { tag: 'float', value: left.value * right.value };
-    if (node.op === '/.' && left.tag === 'float' && right.tag === 'float')
-      return { tag: 'float', value: left.value / right.value };
-
-    // String concatenation
-    if (node.op === '^' && left.tag === 'string' && right.tag === 'string')
-      return { tag: 'string', value: left.value + right.value };
-
-    // List append
-    if (node.op === '@' && left.tag === 'list' && right.tag === 'list')
-      return { tag: 'list', elements: [...left.elements, ...right.elements] };
-
-    // Comparison (polymorphic)
-    if (['=', '<>', '<', '>', '<=', '>=', '==', '!='].includes(node.op)) {
-      return this.evalComparison(node.op, left, right);
-    }
-
-    throw new RuntimeError(`Invalid operation: ${this.inferType(left)} ${node.op} ${this.inferType(right)}`, node.line);
-  }
-
-  private evalComparison(op: string, left: Value, right: Value): VBool {
-    const cmp = this.compareValues(left, right);
-    switch (op) {
-      case '=': case '==': return { tag: 'bool', value: cmp === 0 };
-      case '<>': case '!=': return { tag: 'bool', value: cmp !== 0 };
-      case '<': return { tag: 'bool', value: cmp < 0 };
-      case '>': return { tag: 'bool', value: cmp > 0 };
-      case '<=': return { tag: 'bool', value: cmp <= 0 };
-      case '>=': return { tag: 'bool', value: cmp >= 0 };
-      default: return { tag: 'bool', value: false };
-    }
-  }
-
-  private compareValues(a: Value, b: Value): number {
-    if (a.tag === 'int' && b.tag === 'int') return a.value - b.value;
-    if (a.tag === 'float' && b.tag === 'float') return a.value - b.value;
-    if (a.tag === 'string' && b.tag === 'string') return a.value < b.value ? -1 : a.value > b.value ? 1 : 0;
-    if (a.tag === 'char' && b.tag === 'char') return a.value < b.value ? -1 : a.value > b.value ? 1 : 0;
-    if (a.tag === 'bool' && b.tag === 'bool') return (a.value ? 1 : 0) - (b.value ? 1 : 0);
-    if (a.tag === 'unit' && b.tag === 'unit') return 0;
-    if (a.tag === 'list' && b.tag === 'list') {
-      for (let i = 0; i < Math.min(a.elements.length, b.elements.length); i++) {
-        const c = this.compareValues(a.elements[i], b.elements[i]);
-        if (c !== 0) return c;
-      }
-      return a.elements.length - b.elements.length;
-    }
-    if (a.tag === 'tuple' && b.tag === 'tuple') {
-      for (let i = 0; i < Math.min(a.elements.length, b.elements.length); i++) {
-        const c = this.compareValues(a.elements[i], b.elements[i]);
-        if (c !== 0) return c;
-      }
-      return 0;
-    }
-    if (a.tag === 'constructor' && b.tag === 'constructor') {
-      if (a.name !== b.name) return a.name < b.name ? -1 : 1;
-      if (a.value && b.value) return this.compareValues(a.value, b.value);
-      return 0;
-    }
-    return 0;
-  }
-
-  private evalUnary(node: any, env: Environment): Value {
-    const val = this.eval(node.expr, env);
-    if (node.op === '-' && val.tag === 'int') return { tag: 'int', value: -val.value };
-    if (node.op === '-' && val.tag === 'float') return { tag: 'float', value: -val.value };
-    if (node.op === '-.' && val.tag === 'float') return { tag: 'float', value: -val.value };
-    if (node.op === 'not' && val.tag === 'bool') return { tag: 'bool', value: !val.value };
-    throw new RuntimeError(`Invalid unary operation: ${node.op} on ${val.tag}`, node.line);
-  }
-
-  private evalIf(node: any, env: Environment): Value {
-    const cond = this.eval(node.cond, env);
-    if (cond.tag !== 'bool') throw new RuntimeError('Condition must be boolean', node.line);
-    if (cond.value) return this.eval(node.then, env);
-    if (node.else) return this.eval(node.else, env);
-    return { tag: 'unit' };
-  }
-
-  private evalTuple(node: any, env: Environment): Value {
-    return { tag: 'tuple', elements: node.elements.map((e: ASTNode) => this.eval(e, env)) };
-  }
-
-  private evalList(node: any, env: Environment): Value {
-    return { tag: 'list', elements: node.elements.map((e: ASTNode) => this.eval(e, env)) };
-  }
-
-  private evalCons(node: any, env: Environment): Value {
-    const head = this.eval(node.head, env);
-    const tail = this.eval(node.tail, env);
-    if (tail.tag !== 'list') throw new RuntimeError(':: expects a list as second argument', node.line);
-    return { tag: 'list', elements: [head, ...tail.elements] };
-  }
-
-  private evalSequence(node: any, env: Environment): Value {
-    let result: Value = { tag: 'unit' };
-    for (const expr of node.exprs) {
-      result = this.eval(expr, env);
-    }
-    return result;
-  }
-
-  private evalRef(node: any, env: Environment): Value {
-    const val = this.eval(node.expr, env);
-    const id = this.nextHeapId++;
-    const ref: VRef = { tag: 'ref', value: val, id };
-    this.heapObjects.push({ id, type: `${this.inferType(val)} ref`, value: this.displayValue(val), refCount: 1 });
+  allocRef(value: Value): VRef {
+    const ref: VRef = { tag: 'ref', value, id: this.nextHeapId++ };
+    this.heap.push(ref);
     return ref;
   }
 
-  private evalDeref(node: any, env: Environment): Value {
-    const ref = this.eval(node.expr, env);
-    if (ref.tag !== 'ref') throw new RuntimeError('! expects a reference', node.line);
-    return ref.value;
+  allocArray(elements: Value[]): VArray {
+    const array: VArray = { tag: 'array', elements, id: this.nextHeapId++ };
+    this.heap.push(array);
+    return array;
   }
 
-  private evalAssign(node: any, env: Environment): Value {
-    const ref = this.eval(node.ref, env);
-    const val = this.eval(node.value, env);
-    if (ref.tag !== 'ref') throw new RuntimeError(':= expects a reference', node.line);
-    ref.value = val;
-    // Update heap display
-    const heapObj = this.heapObjects.find(h => h.id === ref.id);
-    if (heapObj) {
-      heapObj.value = this.displayValue(val);
-      heapObj.type = `${this.inferType(val)} ref`;
-    }
-    return { tag: 'unit' };
+  allocHashtbl(): VHashtbl {
+    const table: VHashtbl = { tag: 'hashtbl', table: new Map(), id: this.nextHeapId++ };
+    this.heap.push(table);
+    return table;
   }
 
-  private evalConstructor(node: any, env: Environment): Value {
-    if (node.arg) {
-      const arg = this.eval(node.arg, env);
-      return { tag: 'constructor', name: node.name, value: arg };
-    }
-    return { tag: 'constructor', name: node.name };
+  display(value: Value): string {
+    return displayValue(value);
   }
 
-  private evalTypeDecl(node: any): Value {
-    this.typeDefinitions.set(node.name, { params: node.params, variants: node.variants });
-    // Register constructors in environment
-    for (const v of node.variants) {
-      if (/^[A-Z]/.test(v.name)) {
-        if (v.type) {
-          // Constructor with argument
-          this.env.set(v.name, { tag: 'constructor', name: v.name } as VConstructor);
-        } else {
-          // Constructor without argument
-          this.env.set(v.name, { tag: 'constructor', name: v.name } as VConstructor);
-        }
-      }
-    }
-    return { tag: 'unit' };
+  /** Applies a function value to arguments, from the standard library or the evaluator. */
+  apply(func: Value, ...args: Value[]): Value {
+    let result = func;
+    for (const arg of args) result = this.applyOne(result, arg, this.lastLoc);
+    return result;
   }
 
-  private evalExceptionDecl(node: any): Value {
-    this.exceptionTypes.set(node.name, node.type);
-    this.env.set(node.name, { tag: 'constructor', name: node.name } as VConstructor);
-    return { tag: 'unit' };
-  }
-
-  private evalRaise(node: any, env: Environment): never {
-    const val = this.eval(node.expr, env);
-    throw new OCamlException(val, node.line);
-  }
-
-  private evalTryWith(node: any, env: Environment): Value {
-    try {
-      return this.eval(node.expr, env);
-    } catch (e) {
-      if (e instanceof OCamlException) {
-        for (const c of node.cases) {
-          const matchEnv = env.extend('catch');
-          if (this.matchPattern(c.pattern, e.value, matchEnv)) {
-            return this.eval(c.body, matchEnv);
+  // ── Structure items ─────────────────────────────────────────────────────
+  /**
+   * Evaluates one item of a structure and returns the environment for the
+   * items that follow. Rebinding a name opens a new scope instead of
+   * overwriting it, so closures keep seeing the definition they captured:
+   *
+   *   let x = 5   let f () = x   let x = 6   (* f () is still 5 *)
+   */
+  private evalItem(item: TopLevel, env: Environment, topLevel: boolean): Environment {
+    switch (item.kind) {
+      case 'def': {
+        const names = item.bindings.flatMap((b) => this.patternVars(b.pattern));
+        const target = names.some((name) => env.bindings.has(name)) ? env.extend(env.name) : env;
+        this.bindAll(item.rec, item.bindings, env, target);
+        if (topLevel) {
+          for (const name of names) {
+            const shown = isLetter(name.charCodeAt(0)) ? name : `( ${name} )`;
+            this.declaredValues.push({ name: shown, type: '', text: '', value: target.get(name) });
           }
         }
-        throw e; // Re-throw if no match
+        return target;
       }
-      throw e;
-    }
-  }
-
-  private evalRecord(node: any, env: Environment): Value {
-    const fields = new Map<string, Value>();
-    for (const f of node.fields) {
-      fields.set(f.name, this.eval(f.value, env));
-    }
-    return { tag: 'record', fields };
-  }
-
-  private evalFieldAccess(node: any, env: Environment): Value {
-    const obj = this.eval(node.expr, env);
-
-    // Module access
-    if (obj.tag === 'constructor') {
-      const fullName = obj.name + '.' + node.field;
-      const val = env.get(fullName);
-      if (val) return val;
-
-      // Handle module functions
-      return this.resolveModuleAccess(obj.name, node.field, node.line);
-    }
-
-    if (obj.tag === 'record') {
-      const val = obj.fields.get(node.field);
-      if (val === undefined) throw new RuntimeError(`Unknown field ${node.field}`, node.line);
-      return val;
-    }
-
-    throw new RuntimeError(`Cannot access field ${node.field}`, node.line);
-  }
-
-  private evalFor(node: any, env: Environment): Value {
-    const start = this.eval(node.start, env);
-    const end = this.eval(node.end, env);
-    if (start.tag !== 'int' || end.tag !== 'int') throw new RuntimeError('For loop bounds must be integers', node.line);
-
-    const forEnv = env.extend('for');
-    if (node.up) {
-      for (let i = start.value; i <= end.value; i++) {
-        forEnv.set(node.var, { tag: 'int', value: i });
-        this.eval(node.body, forEnv);
-      }
-    } else {
-      for (let i = start.value; i >= end.value; i--) {
-        forEnv.set(node.var, { tag: 'int', value: i });
-        this.eval(node.body, forEnv);
-      }
-    }
-    return { tag: 'unit' };
-  }
-
-  private evalWhile(node: any, env: Environment): Value {
-    while (true) {
-      const cond = this.eval(node.cond, env);
-      if (cond.tag !== 'bool') throw new RuntimeError('While condition must be boolean', node.line);
-      if (!cond.value) break;
-      this.eval(node.body, env);
-    }
-    return { tag: 'unit' };
-  }
-
-  private evalArray(node: any, env: Environment): Value {
-    const elements = node.elements.map((e: ASTNode) => this.eval(e, env));
-    const id = this.nextHeapId++;
-    this.heapObjects.push({ id, type: 'array', value: `[|${elements.map((e: Value) => this.displayValue(e)).join('; ')}|]`, refCount: 1 });
-    return { tag: 'array', elements, id };
-  }
-
-  private evalArrayAccess(node: any, env: Environment): Value {
-    const arr = this.eval(node.array, env);
-    const idx = this.eval(node.index, env);
-    if (arr.tag !== 'array') throw new RuntimeError('Array access on non-array', node.line);
-    if (idx.tag !== 'int') throw new RuntimeError('Array index must be integer', node.line);
-    if (idx.value < 0 || idx.value >= arr.elements.length)
-      throw new RuntimeError(`Index out of bounds: ${idx.value}`, node.line);
-    return arr.elements[idx.value];
-  }
-
-  private evalArraySet(node: any, env: Environment): Value {
-    const arr = this.eval(node.array, env);
-    const idx = this.eval(node.index, env);
-    const val = this.eval(node.value, env);
-    if (arr.tag !== 'array') throw new RuntimeError('Array set on non-array', node.line);
-    if (idx.tag !== 'int') throw new RuntimeError('Array index must be integer', node.line);
-    if (idx.value < 0 || idx.value >= arr.elements.length)
-      throw new RuntimeError(`Index out of bounds: ${idx.value}`, node.line);
-    arr.elements[idx.value] = val;
-    return { tag: 'unit' };
-  }
-
-  // ── Printf ──────────────────────────────────────────────────────────────
-  private evalPrintf(node: any, env: Environment): Value {
-    const fmt = node.format;
-    const args = node.args.map((a: ASTNode) => this.eval(a, env));
-    let result = '';
-    let argIdx = 0;
-
-    let i = 0;
-    while (i < fmt.length) {
-      if (fmt[i] === '%' && i + 1 < fmt.length) {
-        i++;
-        const spec = fmt[i];
-        switch (spec) {
-          case 'd': case 'i':
-            result += argIdx < args.length && args[argIdx].tag === 'int' ? args[argIdx].value.toString() : '?';
-            argIdx++;
-            break;
-          case 'f':
-            result += argIdx < args.length && args[argIdx].tag === 'float' ? args[argIdx].value.toString() : '?';
-            argIdx++;
-            break;
-          case 's':
-            result += argIdx < args.length && args[argIdx].tag === 'string' ? args[argIdx].value : '?';
-            argIdx++;
-            break;
-          case 'c':
-            result += argIdx < args.length && args[argIdx].tag === 'char' ? args[argIdx].value : '?';
-            argIdx++;
-            break;
-          case 'b':
-            result += argIdx < args.length && args[argIdx].tag === 'bool' ? args[argIdx].value.toString() : '?';
-            argIdx++;
-            break;
-          case '%':
-            result += '%';
-            break;
-          case 'n':
-            result += '\n';
-            break;
-          default:
-            result += '%' + spec;
+      case 'typedecl':
+        for (const def of item.decls) {
+          this.registerType(def);
+          if (topLevel) this.declaredValues.push({ name: def.name, type: 'type', text: typeDefToString(def) });
         }
+        return env;
+      case 'exceptiondecl': {
+        this.constructorType.set(item.name, 'exn');
+        if (topLevel) {
+          const arg = item.arg ? ` of ${typeToString(item.arg)}` : '';
+          this.declaredValues.push({ name: item.name, type: 'exception', text: `exception ${item.name}${arg}` });
+        }
+        return env;
+      }
+      case 'open': {
+        const opened = env.extend(env.name);
+        this.openModule(item.module, env, opened, item.loc);
+        return opened;
+      }
+      case 'module': {
+        let moduleEnv = env.extend(item.name);
+        for (const inner of item.items) moduleEnv = this.evalItem(inner, moduleEnv, false);
+        // Export the module's bindings under their qualified names.
+        const scopes: Environment[] = [];
+        for (let scope = moduleEnv; scope !== env; scope = scope.parent!) scopes.push(scope);
+        for (const scope of scopes.reverse()) {
+          for (const [name, value] of scope.bindings) env.set(`${item.name}.${name}`, value);
+        }
+        if (topLevel) this.declaredValues.push({ name: item.name, type: 'type', text: `module ${item.name}` });
+        return env;
+      }
+      case 'modulealias':
+        this.openModule(item.target, env, env, item.loc, `${item.name}.`);
+        return env;
+      case 'moduletype':
+        return env;
+      default: {
+        const result = this.eval(item, env);
+        if (topLevel && result.tag !== 'unit') this.declaredValues.push({ name: '-', type: '', text: '', value: result });
+        return env;
+      }
+    }
+  }
+
+  private registerType(def: TypeDef): void {
+    this.typeDefs = this.typeDefs.filter((d) => d.name !== def.name);
+    this.typeDefs.push(def);
+    if (def.body.kind === 'variant') {
+      def.body.constructors.forEach((c, i) => {
+        this.constructorIndex.set(c.name, i);
+        this.constructorType.set(c.name, typeDefHead(def));
+      });
+    } else if (def.body.kind === 'record') {
+      this.recordTypes.push({ name: typeDefHead(def), fields: def.body.fields.map((f) => f.name) });
+    }
+  }
+
+  /** Copies every binding `Module.x` visible from `from` into `into` as `prefix + x`. */
+  private openModule(module: string, from: Environment, into: Environment, loc: Loc, prefix = ''): void {
+    const qualifier = module + '.';
+    let found = false;
+    for (const [name, value] of from.allBindings()) {
+      if (name.startsWith(qualifier)) {
+        into.set(prefix + name.slice(qualifier.length), value);
+        found = true;
+      }
+    }
+    if (!found) throw new RuntimeError(`Unbound module ${module}`, loc);
+  }
+
+  private patternVars(pattern: Pattern, out: string[] = []): string[] {
+    switch (pattern.kind) {
+      case 'pvar': out.push(pattern.name); break;
+      case 'palias': this.patternVars(pattern.pattern, out); out.push(pattern.name); break;
+      case 'pannot': this.patternVars(pattern.pattern, out); break;
+      case 'ptuple': case 'plist': case 'parray':
+        for (const p of pattern.elements) this.patternVars(p, out);
+        break;
+      case 'pcons': this.patternVars(pattern.head, out); this.patternVars(pattern.tail, out); break;
+      case 'pconstructor': if (pattern.arg) this.patternVars(pattern.arg, out); break;
+      case 'precord': for (const f of pattern.fields) this.patternVars(f.pattern, out); break;
+      case 'por': this.patternVars(pattern.left, out); break;
+    }
+    return out;
+  }
+
+  /**
+   * Evaluates `bindings` and binds their patterns in `target`. Recursive
+   * bindings are evaluated in `target` itself so they can refer to each other.
+   */
+  private bindAll(rec: boolean, bindings: LetBinding[], scope: Environment, target: Environment): void {
+    if (rec) {
+      for (const b of bindings) this.bindPattern(b.pattern, this.eval(b.expr, target), target, b.loc);
+      return;
+    }
+    if (bindings.length === 1) {
+      const b = bindings[0];
+      this.bindPattern(b.pattern, this.eval(b.expr, scope), target, b.loc);
+      return;
+    }
+    const values = bindings.map((b) => this.eval(b.expr, scope));
+    bindings.forEach((b, i) => this.bindPattern(b.pattern, values[i], target, b.loc));
+  }
+
+  // ── Core evaluation ─────────────────────────────────────────────────────
+  /**
+   * Evaluates `node` in `env`. Tail positions (branches, bodies, the last
+   * expression of a sequence, calls in tail position) are handled by looping
+   * instead of recursing, so tail-recursive OCaml functions run in constant
+   * JavaScript stack.
+   */
+  private eval(node: Expr, env: Environment): Value {
+    // Whether this activation already owns a call-stack frame (set by a tail call).
+    let ownsFrame = false;
+    let result: Value;
+
+    loop: for (;;) {
+      if (++this.stepCount > this.maxSteps) {
+        throw new RuntimeError('Maximum execution steps exceeded (possible infinite loop)', node.loc);
+      }
+      if ((this.stepCount & 0x3fff) === 0 && Date.now() - this.startTime > this.maxExecutionTimeMs) {
+        throw new RuntimeError(`Execution time limit exceeded (${this.maxExecutionTimeMs / 1000}s)`, node.loc);
+      }
+
+      switch (node.kind) {
+        case 'literal':
+          result = this.evalLiteral(node.type, node.value);
+          break loop;
+
+        case 'unit':
+          result = UNIT;
+          break loop;
+
+        case 'var': {
+          const value = env.get(node.name);
+          if (value === undefined) throw new RuntimeError(`Unbound value ${node.name}`, node.loc);
+          result = value;
+          break loop;
+        }
+
+        case 'fun':
+          result = { tag: 'fun', params: node.params, body: node.body, env, name: node.name };
+          break loop;
+
+        case 'if': {
+          const cond = this.eval(node.cond, env);
+          if (cond.tag !== 'bool') throw new RuntimeError('The condition of `if` must be a bool', node.cond.loc);
+          if (cond.value) { node = node.then; continue; }
+          if (node.else) { node = node.else; continue; }
+          result = UNIT;
+          break loop;
+        }
+
+        case 'sequence': {
+          const last = node.exprs.length - 1;
+          for (let i = 0; i < last; i++) this.eval(node.exprs[i], env);
+          node = node.exprs[last];
+          continue;
+        }
+
+        case 'let': {
+          const inner = env.extend('let');
+          this.bindAll(node.rec, node.bindings, env, inner);
+          env = inner;
+          node = node.body;
+          continue;
+        }
+
+        case 'match': {
+          const value = this.eval(node.expr, env);
+          const selected = this.selectCase(node.cases, value, env);
+          if (!selected) this.raiseMatchFailure(node.loc);
+          env = selected.env;
+          node = selected.body;
+          continue;
+        }
+
+        case 'try': {
+          const outcome = this.evalTry(node, env);
+          if ('value' in outcome) {
+            result = outcome.value;
+            break loop;
+          }
+          env = outcome.env;
+          node = outcome.body;
+          continue;
+        }
+
+        case 'app': {
+          // OCaml evaluates arguments right to left, then the function.
+          const count = node.args.length;
+          const args: Value[] = new Array(count);
+          for (let i = count - 1; i >= 0; i--) args[i] = this.eval(node.args[i], env);
+          let func = this.eval(node.func, env);
+          this.lastLoc = node.loc;
+
+          let next = 0;
+          let tailCall = false;
+          while (next < count) {
+            if (func.tag !== 'fun') {
+              func = this.applyOne(func, args[next++], node.loc);
+              continue;
+            }
+            const params = func.params;
+            const callEnv: Environment = func.env.extend(func.name ?? 'fun');
+            let bound = 0;
+            while (bound < params.length && next < count) {
+              this.bindPattern(params[bound++], args[next++], callEnv, node.loc);
+            }
+            if (bound < params.length) {
+              // Partial application.
+              func = { tag: 'fun', params: params.slice(bound), body: func.body, env: callEnv, name: func.name };
+            } else if (next === count) {
+              // Saturated call in tail position: reuse this activation.
+              this.enterFrame(func, callEnv, node.loc, ownsFrame);
+              ownsFrame = true;
+              env = callEnv;
+              node = func.body;
+              tailCall = true;
+            } else {
+              func = this.callBody(func, callEnv, node.loc);
+            }
+          }
+          if (tailCall) continue;
+          result = func;
+          break loop;
+        }
+
+        case 'binop':
+          result = this.evalBinOp(node.op, node.left, node.right, env, node.loc);
+          break loop;
+
+        case 'localopen': {
+          const inner = env.extend('open');
+          this.openModule(node.module, env, inner, node.loc);
+          env = inner;
+          node = node.body;
+          continue;
+        }
+
+        case 'annot':
+          node = node.expr;
+          continue;
+
+        default:
+          result = this.evalOther(node, env);
+          break loop;
+      }
+    }
+
+    if (ownsFrame) this.callStack.pop();
+    return result;
+  }
+
+  /** Runs the body of a `try`; on a caught exception, returns the handler to continue with. */
+  private evalTry(node: TryNode, env: Environment): { value: Value } | { env: Environment; body: Expr } {
+    const depth = this.callStack.length;
+    try {
+      return { value: this.eval(node.expr, env) };
+    } catch (e) {
+      if (!(e instanceof OCamlException)) throw e;
+      this.callStack.length = depth;
+      const selected = this.selectCase(node.cases, e.value, env);
+      if (!selected) throw e;
+      return selected;
+    }
+  }
+
+  /**
+   * Expressions with no tail position. They live outside `eval` so that its
+   * stack frame stays small: the depth of recursion an OCaml program can reach
+   * is bounded by the JavaScript stack.
+   */
+  private evalOther(node: OtherExpr, env: Environment): Value {
+    let result: Value;
+    switch (node.kind) {
+    case 'unary': {
+      const value = this.eval(node.expr, env);
+      if (value.tag === 'int' && node.op === '-') result = { tag: 'int', value: -value.value };
+      else if (value.tag === 'float') result = { tag: 'float', value: -value.value };
+      else throw new RuntimeError(`Cannot negate a value of type ${this.inferType(value)}`, node.loc);
+      return result;
+    }
+
+    case 'constructor':
+      result = node.arg
+        ? { tag: 'constructor', name: node.name, value: this.eval(node.arg, env) }
+        : { tag: 'constructor', name: node.name };
+      return result;
+
+    case 'tuple': {
+      const elements: Value[] = new Array(node.elements.length);
+      for (let i = elements.length - 1; i >= 0; i--) elements[i] = this.eval(node.elements[i], env);
+      result = { tag: 'tuple', elements };
+      return result;
+    }
+
+    case 'list': {
+      let list: VList = NIL;
+      for (let i = node.elements.length - 1; i >= 0; i--) {
+        list = { tag: 'cons', head: this.eval(node.elements[i], env), tail: list };
+      }
+      result = list;
+      return result;
+    }
+
+    case 'cons': {
+      const tail = this.eval(node.tail, env);
+      const head = this.eval(node.head, env);
+      if (tail.tag !== 'cons' && tail.tag !== 'nil') {
+        throw new RuntimeError('The right-hand side of `::` must be a list', node.tail.loc);
+      }
+      result = { tag: 'cons', head, tail };
+      return result;
+    }
+
+    case 'array': {
+      const elements: Value[] = new Array(node.elements.length);
+      for (let i = elements.length - 1; i >= 0; i--) elements[i] = this.eval(node.elements[i], env);
+      result = this.allocArray(elements);
+      return result;
+    }
+
+    case 'record':
+      result = this.evalRecord(node.fields, node.base, env, node.loc);
+      return result;
+
+    case 'field': {
+      const record = this.eval(node.expr, env);
+      const value = record.tag === 'record' ? record.fields.get(node.field) : undefined;
+      if (value === undefined) {
+        throw new RuntimeError(
+          record.tag === 'record'
+            ? `This record has no field ${node.field}`
+            : `Cannot read field ${node.field} of a value of type ${this.inferType(record)}`,
+          node.loc,
+        );
+      }
+      result = value;
+      return result;
+    }
+
+    case 'setfield': {
+      const value = this.eval(node.value, env);
+      const record = this.eval(node.expr, env);
+      if (record.tag !== 'record' || !record.fields.has(node.field)) {
+        throw new RuntimeError(`Cannot assign field ${node.field}`, node.loc);
+      }
+      record.fields.set(node.field, value);
+      result = UNIT;
+      return result;
+    }
+
+    case 'index': {
+      const index = this.eval(node.index, env);
+      const target = this.eval(node.expr, env);
+      this.lastLoc = node.loc;
+      if (index.tag !== 'int') throw new RuntimeError('An index must be an int', node.index.loc);
+      if (node.target === 'array') {
+        if (target.tag !== 'array') throw new RuntimeError(`.( ) expects an array, not ${this.inferType(target)}`, node.loc);
+        if (index.value < 0 || index.value >= target.elements.length) this.raiseOutOfBounds();
+        result = target.elements[index.value];
       } else {
-        result += fmt[i];
+        if (target.tag !== 'string') throw new RuntimeError(`.[ ] expects a string, not ${this.inferType(target)}`, node.loc);
+        if (index.value < 0 || index.value >= target.value.length) this.raiseOutOfBounds();
+        result = { tag: 'char', value: target.value[index.value] };
       }
-      i++;
+      return result;
     }
 
-    this.output.push(result);
-    return { tag: 'unit' };
+    case 'setindex': {
+      const value = this.eval(node.value, env);
+      const index = this.eval(node.index, env);
+      const target = this.eval(node.expr, env);
+      this.lastLoc = node.loc;
+      if (target.tag !== 'array') throw new RuntimeError(`.( ) expects an array, not ${this.inferType(target)}`, node.loc);
+      if (index.tag !== 'int') throw new RuntimeError('An index must be an int', node.index.loc);
+      if (index.value < 0 || index.value >= target.elements.length) this.raiseOutOfBounds();
+      target.elements[index.value] = value;
+      result = UNIT;
+      return result;
+    }
+
+    case 'for': {
+      const start = this.eval(node.start, env);
+      const end = this.eval(node.end, env);
+      if (start.tag !== 'int' || end.tag !== 'int') {
+        throw new RuntimeError('The bounds of a `for` loop must be ints', node.loc);
+      }
+      const step = node.up ? 1 : -1;
+      for (let i = start.value; node.up ? i <= end.value : i >= end.value; i += step) {
+        const loopEnv = env.extend('for');
+        loopEnv.set(node.var, { tag: 'int', value: i });
+        this.eval(node.body, loopEnv);
+      }
+      result = UNIT;
+      return result;
+    }
+
+    case 'while': {
+      for (;;) {
+        const cond = this.eval(node.cond, env);
+        if (cond.tag !== 'bool') throw new RuntimeError('The condition of `while` must be a bool', node.cond.loc);
+        if (!cond.value) break;
+        this.eval(node.body, env);
+      }
+      result = UNIT;
+      return result;
+    }
+
+    case 'assert': {
+      const cond = this.eval(node.expr, env);
+      if (cond.tag !== 'bool') throw new RuntimeError('`assert` expects a bool', node.expr.loc);
+      if (!cond.value) {
+        this.lastLoc = node.loc;
+        this.raise('Assert_failure', {
+          tag: 'tuple',
+          elements: [
+            { tag: 'string', value: '//toplevel//' },
+            { tag: 'int', value: node.loc.line },
+            { tag: 'int', value: node.loc.column - 1 },
+          ],
+        });
+      }
+      result = UNIT;
+      return result;
+    }
+    }
   }
 
-  // ── Module Access ───────────────────────────────────────────────────────
-  private resolveModuleAccess(module: string, field: string, line: number): Value {
-    const key = `${module}.${field}`;
-    const val = this.env.get(key);
-    if (val) return val;
-    throw new RuntimeError(`Unbound value ${key}`, line);
+  private evalLiteral(type: string, value: number | string | boolean): Value {
+    switch (type) {
+      case 'int': return { tag: 'int', value: value as number };
+      case 'float': return { tag: 'float', value: value as number };
+      case 'string': return { tag: 'string', value: value as string };
+      case 'char': return { tag: 'char', value: value as string };
+      default: return value ? TRUE : FALSE;
+    }
   }
 
-  // ── Type Inference (basic) ──────────────────────────────────────────────
-  inferType(val: Value): string {
-    switch (val.tag) {
-      case 'int': return 'int';
-      case 'float': return 'float';
-      case 'string': return 'string';
-      case 'char': return 'char';
-      case 'bool': return 'bool';
-      case 'unit': return 'unit';
-      case 'list':
-        if (val.elements.length === 0) return "'a list";
-        return `${this.inferType(val.elements[0])} list`;
-      case 'tuple':
-        return val.elements.map(e => this.inferType(e)).join(' * ');
-      case 'fun': return this.inferFunType(val);
-      case 'recfun': return this.inferRecFunType(val);
-      case 'ref': return `${this.inferType(val.value)} ref`;
+  // ── Calls ───────────────────────────────────────────────────────────────
+  private enterFrame(func: VFun, env: Environment, loc: Loc, replaceTop: boolean): void {
+    const frame: Frame = { name: func.name ?? 'fun', loc, env };
+    if (replaceTop) {
+      this.callStack[this.callStack.length - 1] = frame;
+      return;
+    }
+    if (this.callStack.length >= this.maxRecursionDepth) {
+      throw new RuntimeError(
+        `Stack overflow: maximum recursion depth exceeded (${this.maxRecursionDepth})`, loc,
+      );
+    }
+    this.callStack.push(frame);
+  }
+
+  /** Runs a saturated closure whose parameters are already bound in `env`. */
+  private callBody(func: VFun, env: Environment, loc: Loc): Value {
+    this.enterFrame(func, env, loc, false);
+    const result = this.eval(func.body, env);
+    this.callStack.pop();
+    return result;
+  }
+
+  private applyOne(func: Value, arg: Value, loc: Loc): Value {
+    switch (func.tag) {
+      case 'fun': {
+        const env = func.env.extend(func.name ?? 'fun');
+        this.bindPattern(func.params[0], arg, env, loc);
+        if (func.params.length > 1) {
+          return { tag: 'fun', params: func.params.slice(1), body: func.body, env, name: func.name };
+        }
+        return this.callBody(func, env, loc);
+      }
+      case 'builtin': {
+        if (func.applied.length + 1 >= func.arity) {
+          return func.applied.length === 0 ? func.fn([arg]) : func.fn([...func.applied, arg]);
+        }
+        return { ...func, applied: [...func.applied, arg] };
+      }
       case 'constructor':
-        if (val.value) return val.name;
-        return val.name;
-      case 'builtin': return this.inferBuiltinType(val);
-      case 'record': return 'record';
-      case 'array':
-        if (val.elements.length === 0) return "'a array";
-        return `${this.inferType(val.elements[0])} array`;
-      default: return 'unknown';
+        if (func.value === undefined) return { tag: 'constructor', name: func.name, value: arg };
+        break;
+    }
+    throw new RuntimeError(
+      `This expression has type ${this.inferType(func)}: it is not a function and cannot be applied`, loc,
+    );
+  }
+
+  // ── Pattern matching ────────────────────────────────────────────────────
+  private selectCase(cases: MatchCase[], value: Value, env: Environment): { env: Environment; body: Expr } | null {
+    for (const c of cases) {
+      const caseEnv = env.extend('match');
+      if (!this.matchPattern(c.pattern, value, caseEnv)) continue;
+      if (c.guard) {
+        const guard = this.eval(c.guard, caseEnv);
+        if (guard.tag !== 'bool') throw new RuntimeError('A `when` guard must be a bool', c.guard.loc);
+        if (!guard.value) continue;
+      }
+      return { env: caseEnv, body: c.body };
+    }
+    return null;
+  }
+
+  private raiseMatchFailure(loc: Loc): never {
+    this.lastLoc = loc;
+    return this.raise('Match_failure', {
+      tag: 'tuple',
+      elements: [
+        { tag: 'string', value: '//toplevel//' },
+        { tag: 'int', value: loc.line },
+        { tag: 'int', value: loc.column - 1 },
+      ],
+    });
+  }
+
+  private raiseOutOfBounds(): never {
+    return this.raise('Invalid_argument', { tag: 'string', value: 'index out of bounds' });
+  }
+
+  private bindPattern(pattern: Pattern, value: Value, env: Environment, loc: Loc): void {
+    // Fast path for the overwhelmingly common case.
+    if (pattern.kind === 'pvar' && isLetter(pattern.name.charCodeAt(0))) {
+      env.bindings.set(pattern.name, value);
+      return;
+    }
+    if (!this.matchPattern(pattern, value, env)) this.raiseMatchFailure(loc);
+  }
+
+  private matchPattern(pattern: Pattern, value: Value, env: Environment): boolean {
+    switch (pattern.kind) {
+      case 'pwild':
+        return true;
+      case 'pvar':
+        if (!isLetter(pattern.name.charCodeAt(0))) this.userOperators.add(pattern.name);
+        env.bindings.set(pattern.name, value);
+        return true;
+      case 'punit':
+        return value.tag === 'unit';
+      case 'pliteral':
+        return value.tag === pattern.type && (value as { value?: unknown }).value === pattern.value;
+      case 'prange':
+        return value.tag === 'char' && value.value >= pattern.low && value.value <= pattern.high;
+      case 'ptuple':
+        if (value.tag !== 'tuple' || value.elements.length !== pattern.elements.length) return false;
+        for (let i = 0; i < pattern.elements.length; i++) {
+          if (!this.matchPattern(pattern.elements[i], value.elements[i], env)) return false;
+        }
+        return true;
+      case 'plist': {
+        let cell: Value = value;
+        for (const element of pattern.elements) {
+          if (cell.tag !== 'cons' || !this.matchPattern(element, cell.head, env)) return false;
+          cell = cell.tail;
+        }
+        return cell.tag === 'nil';
+      }
+      case 'parray':
+        if (value.tag !== 'array' || value.elements.length !== pattern.elements.length) return false;
+        return pattern.elements.every((p, i) => this.matchPattern(p, value.elements[i], env));
+      case 'pcons':
+        return value.tag === 'cons'
+          && this.matchPattern(pattern.head, value.head, env)
+          && this.matchPattern(pattern.tail, value.tail, env);
+      case 'pconstructor':
+        if (value.tag !== 'constructor' || value.name !== pattern.name) return false;
+        if (!pattern.arg) return true;
+        return value.value !== undefined && this.matchPattern(pattern.arg, value.value, env);
+      case 'precord':
+        if (value.tag !== 'record') return false;
+        for (const field of pattern.fields) {
+          const fieldValue = value.fields.get(field.name);
+          if (fieldValue === undefined || !this.matchPattern(field.pattern, fieldValue, env)) return false;
+        }
+        return true;
+      case 'por':
+        return this.matchPattern(pattern.left, value, env) || this.matchPattern(pattern.right, value, env);
+      case 'palias':
+        if (!this.matchPattern(pattern.pattern, value, env)) return false;
+        env.bindings.set(pattern.name, value);
+        return true;
+      case 'pannot':
+        return this.matchPattern(pattern.pattern, value, env);
     }
   }
 
-  private inferFunType(val: VFun): string {
-    const paramTypes = val.params.map(() => "'a");
-    return paramTypes.join(' -> ') + ' -> ' + "'b";
+  // ── Operators ───────────────────────────────────────────────────────────
+  private evalBinOp(op: string, leftNode: Expr, rightNode: Expr, env: Environment, loc: Loc): Value {
+    // The boolean operators are lazy in their second operand.
+    if (op === '&&' || op === '||') {
+      const left = this.eval(leftNode, env);
+      if (left.tag !== 'bool') throw new RuntimeError(`The operands of ${op} must be bools`, leftNode.loc);
+      if (left.value === (op === '||')) return left;
+      const right = this.eval(rightNode, env);
+      if (right.tag !== 'bool') throw new RuntimeError(`The operands of ${op} must be bools`, rightNode.loc);
+      return right;
+    }
+
+    const right = this.eval(rightNode, env);
+    const left = this.eval(leftNode, env);
+    this.lastLoc = loc;
+
+    if (!this.userOperators.has(op)) {
+      const result = this.primitive(op, left, right);
+      if (result !== undefined) return result;
+    }
+    const func = env.get(op);
+    if (func === undefined) throw new RuntimeError(`Unbound value (${op})`, loc);
+    return this.applyOne(this.applyOne(func, left, loc), right, loc);
   }
 
-  private inferRecFunType(val: VRecFun): string {
-    const paramTypes = val.params.map(() => "'a");
-    return paramTypes.join(' -> ') + ' -> ' + "'b";
+  /**
+   * The built-in meaning of a binary operator, or `undefined` when `op` is not
+   * a primitive. Also backs the operator sections `( + )` in the standard library.
+   */
+  primitive(op: string, a: Value, b: Value): Value | undefined {
+    switch (op) {
+      case '+': case '-': case '*': case '/': case 'mod':
+      case 'land': case 'lor': case 'lxor': case 'lsl': case 'lsr': case 'asr': {
+        if (a.tag !== 'int' || b.tag !== 'int') this.operandError(op, 'int', a, b);
+        const x = a.value;
+        const y = b.value;
+        switch (op) {
+          case '+': return { tag: 'int', value: x + y };
+          case '-': return { tag: 'int', value: x - y };
+          case '*': return { tag: 'int', value: x * y };
+          case '/':
+            if (y === 0) this.raise('Division_by_zero');
+            return { tag: 'int', value: Math.trunc(x / y) };
+          case 'mod':
+            if (y === 0) this.raise('Division_by_zero');
+            return { tag: 'int', value: x % y };
+          default: return { tag: 'int', value: bitwise(op, x, y) };
+        }
+      }
+      case '+.': case '-.': case '*.': case '/.': case '**': {
+        if (a.tag !== 'float' || b.tag !== 'float') this.operandError(op, 'float', a, b);
+        const x = a.value;
+        const y = b.value;
+        switch (op) {
+          case '+.': return { tag: 'float', value: x + y };
+          case '-.': return { tag: 'float', value: x - y };
+          case '*.': return { tag: 'float', value: x * y };
+          case '/.': return { tag: 'float', value: x / y };
+          default: return { tag: 'float', value: Math.pow(x, y) };
+        }
+      }
+      case '^':
+        if (a.tag !== 'string' || b.tag !== 'string') this.operandError(op, 'string', a, b);
+        return { tag: 'string', value: a.value + b.value };
+      case '@': {
+        if ((a.tag !== 'cons' && a.tag !== 'nil') || (b.tag !== 'cons' && b.tag !== 'nil')) {
+          this.operandError(op, 'list', a, b);
+        }
+        if (a.tag === 'nil') return b;
+        const items: Value[] = [];
+        for (let cell: VList = a; cell.tag === 'cons'; cell = cell.tail) items.push(cell.head);
+        return listFromArray(items, b);
+      }
+      case '=': return this.compare(a, b, true) === 0 ? TRUE : FALSE;
+      case '<>': return this.compare(a, b, true) !== 0 ? TRUE : FALSE;
+      case '<': return this.compare(a, b) < 0 ? TRUE : FALSE;
+      case '>': return this.compare(a, b) > 0 ? TRUE : FALSE;
+      case '<=': return this.compare(a, b) <= 0 ? TRUE : FALSE;
+      case '>=': return this.compare(a, b) >= 0 ? TRUE : FALSE;
+      case '==': return physicallyEqual(a, b) ? TRUE : FALSE;
+      case '!=': return physicallyEqual(a, b) ? FALSE : TRUE;
+      case ':=':
+        if (a.tag !== 'ref') throw new RuntimeError(`The left-hand side of := must be a reference, not ${this.inferType(a)}`, this.lastLoc);
+        a.value = b;
+        return UNIT;
+      default:
+        return undefined;
+    }
   }
 
-  private inferBuiltinType(val: VBuiltin): string {
-    return val.name;
+  private operandError(op: string, expected: string, a: Value, b: Value): never {
+    const culprit = this.inferType(a).endsWith(expected) ? b : a;
+    throw new RuntimeError(
+      `Type error: ${op} expects operands of type ${expected}, but one has type ${this.inferType(culprit)}`,
+      this.lastLoc,
+    );
   }
 
-  // ── Value Display ───────────────────────────────────────────────────────
-  displayValue(val: Value, depth: number = 0): string {
-    return standaloneDisplayValue(val, depth);
+  /**
+   * OCaml's polymorphic `compare`. With `equality`, NaN is unequal to itself
+   * (the semantics of `=`); otherwise NaN sorts below every other float.
+   */
+  compare(a: Value, b: Value, equality = false): number {
+    // Iterate along list tails so long lists do not overflow the stack.
+    for (;;) {
+      if (a.tag === 'cons' && b.tag === 'cons') {
+        const c = this.compare(a.head, b.head, equality);
+        if (c !== 0) return c;
+        a = a.tail;
+        b = b.tail;
+        continue;
+      }
+      break;
+    }
+    if (a.tag === 'nil' || b.tag === 'nil') {
+      if (a.tag === b.tag) return 0;
+      return a.tag === 'nil' ? -1 : 1;
+    }
+    if (a.tag !== b.tag) {
+      throw new RuntimeError(
+        `Type error: cannot compare a value of type ${this.inferType(a)} with a value of type ${this.inferType(b)}`,
+        this.lastLoc,
+      );
+    }
+    switch (a.tag) {
+      case 'int':
+        return Math.sign(a.value - (b as typeof a).value);
+      case 'float': {
+        const x = a.value;
+        const y = (b as typeof a).value;
+        if (x === y) return 0;
+        if (Number.isNaN(x) || Number.isNaN(y)) {
+          if (equality) return 1;
+          return Number.isNaN(x) ? (Number.isNaN(y) ? 0 : -1) : 1;
+        }
+        return x < y ? -1 : 1;
+      }
+      case 'string': case 'char': {
+        const y = (b as typeof a).value;
+        return a.value === y ? 0 : a.value < y ? -1 : 1;
+      }
+      case 'bool':
+        return Number(a.value) - Number((b as typeof a).value);
+      case 'unit':
+        return 0;
+      case 'tuple': {
+        const other = (b as typeof a).elements;
+        for (let i = 0; i < a.elements.length; i++) {
+          const c = this.compare(a.elements[i], other[i], equality);
+          if (c !== 0) return c;
+        }
+        return 0;
+      }
+      case 'array': {
+        const other = (b as typeof a).elements;
+        if (a.elements.length !== other.length) return a.elements.length < other.length ? -1 : 1;
+        for (let i = 0; i < a.elements.length; i++) {
+          const c = this.compare(a.elements[i], other[i], equality);
+          if (c !== 0) return c;
+        }
+        return 0;
+      }
+      case 'ref':
+        return this.compare(a.value, (b as typeof a).value, equality);
+      case 'record': {
+        const other = (b as typeof a).fields;
+        for (const [name, value] of a.fields) {
+          const c = this.compare(value, other.get(name) ?? UNIT, equality);
+          if (c !== 0) return c;
+        }
+        return 0;
+      }
+      case 'constructor': {
+        const other = b as typeof a;
+        // Constant constructors sort before those carrying an argument.
+        if ((a.value === undefined) !== (other.value === undefined)) return a.value === undefined ? -1 : 1;
+        if (a.name !== other.name) {
+          const i = this.constructorIndex.get(a.name);
+          const j = this.constructorIndex.get(other.name);
+          if (i !== undefined && j !== undefined) return i < j ? -1 : 1;
+          return a.name < other.name ? -1 : 1;
+        }
+        return a.value === undefined ? 0 : this.compare(a.value, other.value!, equality);
+      }
+      case 'fun': case 'builtin':
+        return this.raise('Invalid_argument', { tag: 'string', value: 'compare: functional value' });
+      default:
+        return a === b ? 0 : 1;
+    }
   }
 
-  // ── Memory State ────────────────────────────────────────────────────────
+  // ── Records ─────────────────────────────────────────────────────────────
+  private evalRecord(
+    fields: { name: string; value: Expr }[], baseNode: Expr | undefined, env: Environment, loc: Loc,
+  ): VRecord {
+    const given = new Map<string, Value>();
+    for (let i = fields.length - 1; i >= 0; i--) given.set(fields[i].name, this.eval(fields[i].value, env));
+
+    if (baseNode) {
+      const base = this.eval(baseNode, env);
+      if (base.tag !== 'record') throw new RuntimeError('`with` expects a record', baseNode.loc);
+      const copy = new Map(base.fields);
+      for (const [name, value] of given) {
+        if (!copy.has(name)) throw new RuntimeError(`This record has no field ${name}`, loc);
+        copy.set(name, value);
+      }
+      return { tag: 'record', fields: copy };
+    }
+
+    // Store the fields in declaration order, which is how OCaml prints them.
+    const declared = this.recordTypeOf(given);
+    if (!declared) return { tag: 'record', fields: new Map(fields.map((f) => [f.name, given.get(f.name)!])) };
+    return { tag: 'record', fields: new Map(declared.fields.map((name) => [name, given.get(name)!])) };
+  }
+
+  /** The most recently declared record type with exactly these fields. */
+  private recordTypeOf(fields: Map<string, Value>): { name: string; fields: string[] } | undefined {
+    for (let i = this.recordTypes.length - 1; i >= 0; i--) {
+      const type = this.recordTypes[i];
+      if (type.fields.length === fields.size && type.fields.every((f) => fields.has(f))) return type;
+    }
+    return undefined;
+  }
+
+  // ── Types of runtime values ─────────────────────────────────────────────
+  // Until the static type checker lands, types shown in the UI are read off
+  // the runtime values, so functions and empty containers stay imprecise.
+  inferType(val: Value): string {
+    const wrap = (v: Value) => {
+      const type = this.inferType(v);
+      return v.tag === 'tuple' || v.tag === 'fun' || v.tag === 'builtin' ? `(${type})` : type;
+    };
+    switch (val.tag) {
+      case 'int': case 'float': case 'string': case 'char': case 'bool': case 'unit':
+        return val.tag;
+      case 'nil': return "'a list";
+      case 'cons': return `${wrap(val.head)} list`;
+      case 'tuple': return val.elements.map(wrap).join(' * ');
+      case 'fun': return [...val.params.map(() => "'a"), "'b"].join(' -> ');
+      case 'builtin': return val.name;
+      case 'ref': return `${wrap(val.value)} ref`;
+      case 'array': return val.elements.length === 0 ? "'a array" : `${wrap(val.elements[0])} array`;
+      case 'hashtbl': return "('a, 'b) Hashtbl.t";
+      case 'record': return this.recordTypeOf(val.fields)?.name ?? 'record';
+      case 'constructor':
+        if (val.name === 'Some' && val.value) return `${wrap(val.value)} option`;
+        return this.constructorType.get(val.name) ?? 'exn';
+    }
+  }
+
+  // ── Memory state ────────────────────────────────────────────────────────
   getMemoryState(): MemoryState {
-    const stack: StackFrameType[] = [];
-
-    // Global environment
-    const globalVars: VariableInfo[] = [];
-    for (const [name, val] of this.env.bindings) {
-      if (!this.isStdlibName(name)) {
-        globalVars.push({
-          name,
-          value: this.displayValue(val),
-          type: this.inferType(val),
-        });
-      }
-    }
-    if (globalVars.length > 0) {
-      stack.push({ name: 'Global', variables: globalVars });
-    }
-
-    // Call stack frames (up to 20)
-    for (const frame of this.callStack.slice(-20)) {
-      if (frame.name === 'toplevel') continue;
+    const describe = (bindings: Map<string, Value>): VariableInfo[] => {
       const vars: VariableInfo[] = [];
-      for (const [name, val] of frame.env.bindings) {
-        vars.push({
-          name,
-          value: this.displayValue(val),
-          type: this.inferType(val),
-        });
+      for (const [name, val] of bindings) {
+        if (name === HIDDEN_NAME || this.stdlib.get(name) === val) continue;
+        vars.push({ name, value: displayValue(val), type: this.inferType(val) });
       }
-      if (vars.length > 0) {
-        stack.push({ name: frame.name, variables: vars, line: frame.line });
-      }
+      return vars;
+    };
+
+    const globalVars = describe(this.env.allBindings());
+    const stack: StackFrameType[] = [];
+    if (globalVars.length > 0) stack.push({ name: 'Global', variables: globalVars });
+
+    // Frames still on the stack when execution stopped (after an error), up to 20.
+    for (const frame of this.callStack.slice(-20)) {
+      const variables = describe(frame.env.bindings);
+      if (variables.length > 0) stack.push({ name: frame.name, variables, line: frame.loc.line });
     }
 
-    const typeDefsArr = Array.from(this.typeDefinitions.entries()).map(([name, def]) => ({
-      name,
-      definition: def.variants.map(v => v.type ? `${v.name} of ${v.type}` : v.name).join(' | '),
+    const heap: HeapObject[] = this.heap.slice(0, MAX_HEAP_SHOWN).map((object) => ({
+      id: object.id,
+      type: this.inferType(object),
+      value: object.tag === 'ref' ? displayValue(object.value) : displayValue(object),
+      refCount: 1,
     }));
 
     return {
       stack,
-      heap: this.heapObjects,
+      heap,
       environment: globalVars,
-      typeDefinitions: typeDefsArr,
+      typeDefinitions: this.typeDefs.map((def) => ({
+        name: typeDefHead(def),
+        definition: typeDefBodyToString(def.body),
+      })),
     };
-  }
-
-  private isStdlibName(name: string): boolean {
-    return name.startsWith('List.') || name.startsWith('Array.') || name.startsWith('String.') ||
-      name.startsWith('Char.') || name.startsWith('Hashtbl.') || name.startsWith('Buffer.') ||
-      ['print_string', 'print_int', 'print_float', 'print_char', 'print_endline', 'print_newline',
-        'string_of_int', 'string_of_float', 'int_of_string', 'float_of_string', 'int_of_float',
-        'float_of_int', 'char_of_int', 'int_of_char', 'string_of_bool', 'bool_of_string',
-        'String.length', 'String.sub', 'String.concat', 'String.make', 'String.uppercase_ascii',
-        'String.lowercase_ascii', 'String.contains',
-        'fst', 'snd', 'min', 'max', 'abs', 'abs_float', 'sqrt', 'succ', 'pred',
-        'failwith', 'invalid_arg', 'ignore',
-        'Some', 'None', 'Failure', 'Invalid_argument', 'Not_found', 'Exit',
-      ].includes(name);
-  }
-
-  // ── Standard Library ────────────────────────────────────────────────────
-  private installStdlib(): void {
-    const env = this.env;
-    const mkBuiltin = (name: string, arity: number, fn: (args: Value[]) => Value): VBuiltin => ({
-      tag: 'builtin', name, arity, fn, applied: []
-    });
-
-    // Print functions
-    env.set('print_string', mkBuiltin('string -> unit', 1, (args) => {
-      if (args[0].tag === 'string') this.output.push(args[0].value);
-      return { tag: 'unit' };
-    }));
-
-    env.set('print_int', mkBuiltin('int -> unit', 1, (args) => {
-      if (args[0].tag === 'int') this.output.push(args[0].value.toString());
-      return { tag: 'unit' };
-    }));
-
-    env.set('print_float', mkBuiltin('float -> unit', 1, (args) => {
-      if (args[0].tag === 'float') this.output.push(args[0].value.toString());
-      return { tag: 'unit' };
-    }));
-
-    env.set('print_char', mkBuiltin('char -> unit', 1, (args) => {
-      if (args[0].tag === 'char') this.output.push(args[0].value);
-      return { tag: 'unit' };
-    }));
-
-    env.set('print_endline', mkBuiltin('string -> unit', 1, (args) => {
-      if (args[0].tag === 'string') this.output.push(args[0].value + '\n');
-      return { tag: 'unit' };
-    }));
-
-    env.set('print_newline', mkBuiltin('unit -> unit', 1, (_) => {
-      this.output.push('\n');
-      return { tag: 'unit' };
-    }));
-
-    env.set('prerr_endline', mkBuiltin('string -> unit', 1, (args) => {
-      if (args[0].tag === 'string') this.output.push(args[0].value + '\n');
-      return { tag: 'unit' };
-    }));
-
-    // Conversion functions
-    env.set('string_of_int', mkBuiltin('int -> string', 1, (args) => {
-      if (args[0].tag === 'int') return { tag: 'string', value: args[0].value.toString() };
-      throw new RuntimeError('string_of_int: expected int');
-    }));
-
-    env.set('string_of_float', mkBuiltin('float -> string', 1, (args) => {
-      if (args[0].tag === 'float') return { tag: 'string', value: args[0].value.toString() };
-      throw new RuntimeError('string_of_float: expected float');
-    }));
-
-    env.set('int_of_string', mkBuiltin('string -> int', 1, (args) => {
-      if (args[0].tag === 'string') {
-        const n = parseInt(args[0].value);
-        if (isNaN(n)) throw new RuntimeError('int_of_string: invalid argument');
-        return { tag: 'int', value: n };
-      }
-      throw new RuntimeError('int_of_string: expected string');
-    }));
-
-    env.set('float_of_string', mkBuiltin('string -> float', 1, (args) => {
-      if (args[0].tag === 'string') {
-        const n = parseFloat(args[0].value);
-        if (isNaN(n)) throw new RuntimeError('float_of_string: invalid argument');
-        return { tag: 'float', value: n };
-      }
-      throw new RuntimeError('float_of_string: expected string');
-    }));
-
-    env.set('int_of_float', mkBuiltin('float -> int', 1, (args) => {
-      if (args[0].tag === 'float') return { tag: 'int', value: Math.trunc(args[0].value) };
-      throw new RuntimeError('int_of_float: expected float');
-    }));
-
-    env.set('float_of_int', mkBuiltin('int -> float', 1, (args) => {
-      if (args[0].tag === 'int') return { tag: 'float', value: args[0].value };
-      throw new RuntimeError('float_of_int: expected int');
-    }));
-
-    env.set('char_of_int', mkBuiltin('int -> char', 1, (args) => {
-      if (args[0].tag === 'int') return { tag: 'char', value: String.fromCharCode(args[0].value) };
-      throw new RuntimeError('char_of_int: expected int');
-    }));
-
-    env.set('int_of_char', mkBuiltin('char -> int', 1, (args) => {
-      if (args[0].tag === 'char') return { tag: 'int', value: args[0].value.charCodeAt(0) };
-      throw new RuntimeError('int_of_char: expected char');
-    }));
-
-    env.set('string_of_bool', mkBuiltin('bool -> string', 1, (args) => {
-      if (args[0].tag === 'bool') return { tag: 'string', value: args[0].value ? 'true' : 'false' };
-      throw new RuntimeError('string_of_bool: expected bool');
-    }));
-
-    // Math functions
-    env.set('abs', mkBuiltin('int -> int', 1, (args) => {
-      if (args[0].tag === 'int') return { tag: 'int', value: Math.abs(args[0].value) };
-      throw new RuntimeError('abs: expected int');
-    }));
-
-    env.set('abs_float', mkBuiltin('float -> float', 1, (args) => {
-      if (args[0].tag === 'float') return { tag: 'float', value: Math.abs(args[0].value) };
-      throw new RuntimeError('abs_float: expected float');
-    }));
-
-    env.set('sqrt', mkBuiltin('float -> float', 1, (args) => {
-      if (args[0].tag === 'float') return { tag: 'float', value: Math.sqrt(args[0].value) };
-      throw new RuntimeError('sqrt: expected float');
-    }));
-
-    env.set('succ', mkBuiltin('int -> int', 1, (args) => {
-      if (args[0].tag === 'int') return { tag: 'int', value: args[0].value + 1 };
-      throw new RuntimeError('succ: expected int');
-    }));
-
-    env.set('pred', mkBuiltin('int -> int', 1, (args) => {
-      if (args[0].tag === 'int') return { tag: 'int', value: args[0].value - 1 };
-      throw new RuntimeError('pred: expected int');
-    }));
-
-    env.set('min', mkBuiltin("'a -> 'a -> 'a", 2, (args) => {
-      return this.compareValues(args[0], args[1]) <= 0 ? args[0] : args[1];
-    }));
-
-    env.set('max', mkBuiltin("'a -> 'a -> 'a", 2, (args) => {
-      return this.compareValues(args[0], args[1]) >= 0 ? args[0] : args[1];
-    }));
-
-    // Tuple functions
-    env.set('fst', mkBuiltin("'a * 'b -> 'a", 1, (args) => {
-      if (args[0].tag === 'tuple' && args[0].elements.length >= 2) return args[0].elements[0];
-      throw new RuntimeError('fst: expected pair');
-    }));
-
-    env.set('snd', mkBuiltin("'a * 'b -> 'b", 1, (args) => {
-      if (args[0].tag === 'tuple' && args[0].elements.length >= 2) return args[0].elements[1];
-      throw new RuntimeError('snd: expected pair');
-    }));
-
-    // Option type
-    env.set('Some', { tag: 'constructor', name: 'Some' } as VConstructor);
-    env.set('None', { tag: 'constructor', name: 'None' } as VConstructor);
-
-    // Exception constructors
-    env.set('Failure', { tag: 'constructor', name: 'Failure' } as VConstructor);
-    env.set('Invalid_argument', { tag: 'constructor', name: 'Invalid_argument' } as VConstructor);
-    env.set('Not_found', { tag: 'constructor', name: 'Not_found' } as VConstructor);
-    env.set('Exit', { tag: 'constructor', name: 'Exit' } as VConstructor);
-
-    env.set('failwith', mkBuiltin('string -> _', 1, (args) => {
-      throw new OCamlException({ tag: 'constructor', name: 'Failure', value: args[0] }, 0);
-    }));
-
-    env.set('invalid_arg', mkBuiltin('string -> _', 1, (args) => {
-      throw new OCamlException({ tag: 'constructor', name: 'Invalid_argument', value: args[0] }, 0);
-    }));
-
-    env.set('ignore', mkBuiltin("'a -> unit", 1, (_) => ({ tag: 'unit' })));
-
-    // ── List module ─────────────────────────────────────────────────────
-    env.set('List.length', mkBuiltin("'a list -> int", 1, (args) => {
-      if (args[0].tag === 'list') return { tag: 'int', value: args[0].elements.length };
-      throw new RuntimeError('List.length: expected list');
-    }));
-
-    env.set('List.hd', mkBuiltin("'a list -> 'a", 1, (args) => {
-      if (args[0].tag === 'list' && args[0].elements.length > 0) return args[0].elements[0];
-      throw new RuntimeError('List.hd: empty list');
-    }));
-
-    env.set('List.tl', mkBuiltin("'a list -> 'a list", 1, (args) => {
-      if (args[0].tag === 'list' && args[0].elements.length > 0) return { tag: 'list', elements: args[0].elements.slice(1) };
-      throw new RuntimeError('List.tl: empty list');
-    }));
-
-    env.set('List.rev', mkBuiltin("'a list -> 'a list", 1, (args) => {
-      if (args[0].tag === 'list') return { tag: 'list', elements: [...args[0].elements].reverse() };
-      throw new RuntimeError('List.rev: expected list');
-    }));
-
-    env.set('List.map', mkBuiltin("('a -> 'b) -> 'a list -> 'b list", 2, (args) => {
-      const fn = args[0];
-      const list = args[1];
-      if (list.tag !== 'list') throw new RuntimeError('List.map: expected list');
-      const result = list.elements.map(e => this.applyOne(fn, e, 0));
-      return { tag: 'list', elements: result };
-    }));
-
-    env.set('List.mapi', mkBuiltin("(int -> 'a -> 'b) -> 'a list -> 'b list", 2, (args) => {
-      const fn = args[0];
-      const list = args[1];
-      if (list.tag !== 'list') throw new RuntimeError('List.mapi: expected list');
-      const result = list.elements.map((e, i) => {
-        const partialFn = this.applyOne(fn, { tag: 'int', value: i }, 0);
-        return this.applyOne(partialFn, e, 0);
-      });
-      return { tag: 'list', elements: result };
-    }));
-
-    env.set('List.filter', mkBuiltin("('a -> bool) -> 'a list -> 'a list", 2, (args) => {
-      const fn = args[0];
-      const list = args[1];
-      if (list.tag !== 'list') throw new RuntimeError('List.filter: expected list');
-      const result = list.elements.filter(e => {
-        const v = this.applyOne(fn, e, 0);
-        return v.tag === 'bool' && v.value;
-      });
-      return { tag: 'list', elements: result };
-    }));
-
-    env.set('List.fold_left', mkBuiltin("('a -> 'b -> 'a) -> 'a -> 'b list -> 'a", 3, (args) => {
-      const fn = args[0];
-      let acc = args[1];
-      const list = args[2];
-      if (list.tag !== 'list') throw new RuntimeError('List.fold_left: expected list');
-      for (const e of list.elements) {
-        const partial = this.applyOne(fn, acc, 0);
-        acc = this.applyOne(partial, e, 0);
-      }
-      return acc;
-    }));
-
-    env.set('List.fold_right', mkBuiltin("('a -> 'b -> 'b) -> 'a list -> 'b -> 'b", 3, (args) => {
-      const fn = args[0];
-      const list = args[1];
-      let acc = args[2];
-      if (list.tag !== 'list') throw new RuntimeError('List.fold_right: expected list');
-      for (let i = list.elements.length - 1; i >= 0; i--) {
-        const partial = this.applyOne(fn, list.elements[i], 0);
-        acc = this.applyOne(partial, acc, 0);
-      }
-      return acc;
-    }));
-
-    env.set('List.iter', mkBuiltin("('a -> unit) -> 'a list -> unit", 2, (args) => {
-      const fn = args[0];
-      const list = args[1];
-      if (list.tag !== 'list') throw new RuntimeError('List.iter: expected list');
-      for (const e of list.elements) this.applyOne(fn, e, 0);
-      return { tag: 'unit' };
-    }));
-
-    env.set('List.nth', mkBuiltin("'a list -> int -> 'a", 2, (args) => {
-      if (args[0].tag !== 'list') throw new RuntimeError('List.nth: expected list');
-      if (args[1].tag !== 'int') throw new RuntimeError('List.nth: expected int');
-      if (args[1].value < 0 || args[1].value >= args[0].elements.length)
-        throw new RuntimeError('List.nth: index out of bounds');
-      return args[0].elements[args[1].value];
-    }));
-
-    env.set('List.mem', mkBuiltin("'a -> 'a list -> bool", 2, (args) => {
-      if (args[1].tag !== 'list') throw new RuntimeError('List.mem: expected list');
-      return { tag: 'bool', value: args[1].elements.some(e => this.compareValues(args[0], e) === 0) };
-    }));
-
-    env.set('List.sort', mkBuiltin("('a -> 'a -> int) -> 'a list -> 'a list", 2, (args) => {
-      const fn = args[0];
-      if (args[1].tag !== 'list') throw new RuntimeError('List.sort: expected list');
-      const sorted = [...args[1].elements].sort((a, b) => {
-        const result = this.applyOne(this.applyOne(fn, a, 0), b, 0);
-        if (result.tag !== 'int') throw new RuntimeError('List.sort: comparison must return int');
-        return result.value;
-      });
-      return { tag: 'list', elements: sorted };
-    }));
-
-    env.set('List.assoc', mkBuiltin("'a -> ('a * 'b) list -> 'b", 2, (args) => {
-      if (args[1].tag !== 'list') throw new RuntimeError('List.assoc: expected list');
-      for (const e of args[1].elements) {
-        if (e.tag === 'tuple' && e.elements.length >= 2 && this.compareValues(args[0], e.elements[0]) === 0) {
-          return e.elements[1];
-        }
-      }
-      throw new OCamlException({ tag: 'constructor', name: 'Not_found' }, 0);
-    }));
-
-    env.set('List.concat', mkBuiltin("'a list list -> 'a list", 1, (args) => {
-      if (args[0].tag !== 'list') throw new RuntimeError('List.concat: expected list');
-      const result: Value[] = [];
-      for (const e of args[0].elements) {
-        if (e.tag === 'list') result.push(...e.elements);
-      }
-      return { tag: 'list', elements: result };
-    }));
-
-    env.set('List.flatten', env.get('List.concat')!);
-
-    env.set('List.exists', mkBuiltin("('a -> bool) -> 'a list -> bool", 2, (args) => {
-      if (args[1].tag !== 'list') throw new RuntimeError('List.exists: expected list');
-      return {
-        tag: 'bool', value: args[1].elements.some(e => {
-          const v = this.applyOne(args[0], e, 0);
-          return v.tag === 'bool' && v.value;
-        })
-      };
-    }));
-
-    env.set('List.for_all', mkBuiltin("('a -> bool) -> 'a list -> bool", 2, (args) => {
-      if (args[1].tag !== 'list') throw new RuntimeError('List.for_all: expected list');
-      return {
-        tag: 'bool', value: args[1].elements.every(e => {
-          const v = this.applyOne(args[0], e, 0);
-          return v.tag === 'bool' && v.value;
-        })
-      };
-    }));
-
-    env.set('List.init', mkBuiltin("int -> (int -> 'a) -> 'a list", 2, (args) => {
-      if (args[0].tag !== 'int') throw new RuntimeError('List.init: expected int');
-      const result: Value[] = [];
-      for (let i = 0; i < args[0].value; i++) {
-        result.push(this.applyOne(args[1], { tag: 'int', value: i }, 0));
-      }
-      return { tag: 'list', elements: result };
-    }));
-
-    // ── String module ───────────────────────────────────────────────────
-    env.set('String.length', mkBuiltin('string -> int', 1, (args) => {
-      if (args[0].tag === 'string') return { tag: 'int', value: args[0].value.length };
-      throw new RuntimeError('String.length: expected string');
-    }));
-
-    env.set('String.sub', mkBuiltin('string -> int -> int -> string', 3, (args) => {
-      if (args[0].tag === 'string' && args[1].tag === 'int' && args[2].tag === 'int')
-        return { tag: 'string', value: args[0].value.substring(args[1].value, args[1].value + args[2].value) };
-      throw new RuntimeError('String.sub: invalid arguments');
-    }));
-
-    env.set('String.make', mkBuiltin('int -> char -> string', 2, (args) => {
-      if (args[0].tag === 'int' && args[1].tag === 'char')
-        return { tag: 'string', value: args[1].value.repeat(args[0].value) };
-      throw new RuntimeError('String.make: invalid arguments');
-    }));
-
-    env.set('String.concat', mkBuiltin('string -> string list -> string', 2, (args) => {
-      if (args[0].tag === 'string' && args[1].tag === 'list') {
-        const parts = args[1].elements.map(e => e.tag === 'string' ? e.value : '');
-        return { tag: 'string', value: parts.join(args[0].value) };
-      }
-      throw new RuntimeError('String.concat: invalid arguments');
-    }));
-
-    env.set('String.uppercase_ascii', mkBuiltin('string -> string', 1, (args) => {
-      if (args[0].tag === 'string') return { tag: 'string', value: args[0].value.toUpperCase() };
-      throw new RuntimeError('String.uppercase_ascii: expected string');
-    }));
-
-    env.set('String.lowercase_ascii', mkBuiltin('string -> string', 1, (args) => {
-      if (args[0].tag === 'string') return { tag: 'string', value: args[0].value.toLowerCase() };
-      throw new RuntimeError('String.lowercase_ascii: expected string');
-    }));
-
-    env.set('String.contains', mkBuiltin('string -> char -> bool', 2, (args) => {
-      if (args[0].tag === 'string' && args[1].tag === 'char')
-        return { tag: 'bool', value: args[0].value.includes(args[1].value) };
-      throw new RuntimeError('String.contains: invalid arguments');
-    }));
-
-    // ── Array module ────────────────────────────────────────────────────
-    env.set('Array.length', mkBuiltin("'a array -> int", 1, (args) => {
-      if (args[0].tag === 'array') return { tag: 'int', value: args[0].elements.length };
-      throw new RuntimeError('Array.length: expected array');
-    }));
-
-    env.set('Array.get', mkBuiltin("'a array -> int -> 'a", 2, (args) => {
-      if (args[0].tag === 'array' && args[1].tag === 'int') {
-        if (args[1].value < 0 || args[1].value >= args[0].elements.length)
-          throw new RuntimeError('Array.get: index out of bounds');
-        return args[0].elements[args[1].value];
-      }
-      throw new RuntimeError('Array.get: invalid arguments');
-    }));
-
-    env.set('Array.set', mkBuiltin("'a array -> int -> 'a -> unit", 3, (args) => {
-      if (args[0].tag === 'array' && args[1].tag === 'int') {
-        if (args[1].value < 0 || args[1].value >= args[0].elements.length)
-          throw new RuntimeError('Array.set: index out of bounds');
-        args[0].elements[args[1].value] = args[2];
-        return { tag: 'unit' };
-      }
-      throw new RuntimeError('Array.set: invalid arguments');
-    }));
-
-    env.set('Array.make', mkBuiltin("int -> 'a -> 'a array", 2, (args) => {
-      if (args[0].tag !== 'int') throw new RuntimeError('Array.make: expected int');
-      const id = this.nextHeapId++;
-      return { tag: 'array', elements: Array(args[0].value).fill(args[1]), id };
-    }));
-
-    env.set('Array.init', mkBuiltin("int -> (int -> 'a) -> 'a array", 2, (args) => {
-      if (args[0].tag !== 'int') throw new RuntimeError('Array.init: expected int');
-      const elements: Value[] = [];
-      for (let i = 0; i < args[0].value; i++) {
-        elements.push(this.applyOne(args[1], { tag: 'int', value: i }, 0));
-      }
-      const id = this.nextHeapId++;
-      return { tag: 'array', elements, id };
-    }));
-
-    env.set('Array.to_list', mkBuiltin("'a array -> 'a list", 1, (args) => {
-      if (args[0].tag === 'array') return { tag: 'list', elements: [...args[0].elements] };
-      throw new RuntimeError('Array.to_list: expected array');
-    }));
-
-    env.set('Array.of_list', mkBuiltin("'a list -> 'a array", 1, (args) => {
-      if (args[0].tag === 'list') {
-        const id = this.nextHeapId++;
-        return { tag: 'array', elements: [...args[0].elements], id };
-      }
-      throw new RuntimeError('Array.of_list: expected list');
-    }));
-
-    // ── Char module ─────────────────────────────────────────────────────
-    env.set('Char.chr', mkBuiltin('int -> char', 1, (args) => {
-      if (args[0].tag === 'int') return { tag: 'char', value: String.fromCharCode(args[0].value) };
-      throw new RuntimeError('Char.chr: expected int');
-    }));
-
-    env.set('Char.code', mkBuiltin('char -> int', 1, (args) => {
-      if (args[0].tag === 'char') return { tag: 'int', value: args[0].value.charCodeAt(0) };
-      throw new RuntimeError('Char.code: expected char');
-    }));
   }
 }
 
-// Custom exception type for OCaml exceptions
-class OCamlException extends OCamlError {
-  value: Value;
-  constructor(value: Value, line: number) {
-    super(standaloneDisplayValue(value), line, 0, 'Exception');
-    this.value = value;
+function physicallyEqual(a: Value, b: Value): boolean {
+  if (a === b) return true;
+  if (a.tag !== b.tag) return false;
+  switch (a.tag) {
+    case 'int': case 'char': case 'bool':
+      return a.value === (b as typeof a).value;
+    case 'unit': case 'nil':
+      return true;
+    case 'constructor':
+      return a.value === undefined && (b as typeof a).value === undefined && a.name === (b as typeof a).name;
+    default:
+      return false;
   }
+}
+
+/** Bitwise operators on OCaml's 63-bit integers. */
+function bitwise(op: string, x: number, y: number): number {
+  const a = BigInt(x);
+  const b = BigInt(y);
+  let r: bigint;
+  switch (op) {
+    case 'land': r = a & b; break;
+    case 'lor': r = a | b; break;
+    case 'lxor': r = a ^ b; break;
+    case 'lsl': r = a << b; break;
+    case 'lsr': r = BigInt.asUintN(63, a) >> b; break;
+    default: r = a >> b;
+  }
+  return Number(BigInt.asIntN(63, r));
 }

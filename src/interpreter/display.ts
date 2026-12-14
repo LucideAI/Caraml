@@ -1,39 +1,61 @@
+import { displayFloat, escapeString } from './format';
 import type { Value } from './types';
 
+const MAX_DEPTH = 20;
+const MAX_ITEMS = 300;
+
+/** True when `text` needs parentheses as a constructor argument: `Some (-1)`. */
+function needsParens(val: Value): boolean {
+  return (val.tag === 'constructor' && val.value !== undefined)
+    || ((val.tag === 'int' || val.tag === 'float') && (val.value < 0 || Object.is(val.value, -0)));
+}
+
+function joinItems(items: Value[], depth: number): string {
+  const shown = items.slice(0, MAX_ITEMS).map((e) => displayValue(e, depth + 1));
+  if (items.length > MAX_ITEMS) shown.push('...');
+  return shown.join('; ');
+}
+
 /**
- * Standalone value display function, usable without an Evaluator instance.
- * Used by OCamlException and anywhere else a value needs to be formatted.
+ * Formats a runtime value the way the OCaml toplevel prints it.
+ * Standalone so it can be used without an Evaluator instance.
  */
 export function displayValue(val: Value, depth: number = 0): string {
-  if (depth > 10) return '...';
+  if (depth > MAX_DEPTH) return '...';
   switch (val.tag) {
     case 'int': return val.value.toString();
-    case 'float': {
-      const s = val.value.toString();
-      return s.includes('.') ? s : s + '.';
-    }
-    case 'string': return `"${val.value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\t/g, '\\t')}"`;
-    case 'char': return `'${val.value}'`;
+    case 'float': return displayFloat(val.value);
+    case 'string': return `"${escapeString(val.value)}"`;
+    case 'char': return `'${escapeString(val.value, "'")}'`;
     case 'bool': return val.value ? 'true' : 'false';
     case 'unit': return '()';
-    case 'list':
-      if (val.elements.length === 0) return '[]';
-      return `[${val.elements.map(e => displayValue(e, depth + 1)).join('; ')}]`;
+    case 'nil': return '[]';
+    case 'cons': {
+      const items: Value[] = [];
+      let cell: Value = val;
+      while (cell.tag === 'cons' && items.length <= MAX_ITEMS) {
+        items.push(cell.head);
+        cell = cell.tail;
+      }
+      return `[${joinItems(items, depth)}]`;
+    }
     case 'tuple':
-      return `(${val.elements.map(e => displayValue(e, depth + 1)).join(', ')})`;
+      return `(${val.elements.map((e) => displayValue(e, depth + 1)).join(', ')})`;
     case 'fun': return '<fun>';
-    case 'recfun': return '<fun>';
+    case 'builtin': return '<fun>';
     case 'ref': return `{contents = ${displayValue(val.value, depth + 1)}}`;
-    case 'constructor':
-      if (val.value) return `${val.name} ${displayValue(val.value, depth + 1)}`;
-      return val.name;
-    case 'builtin': return `<fun>`;
+    case 'constructor': {
+      if (val.value === undefined) return val.name;
+      const arg = displayValue(val.value, depth + 1);
+      return `${val.name} ${needsParens(val.value) ? `(${arg})` : arg}`;
+    }
     case 'record': {
       const fields = Array.from(val.fields.entries()).map(([k, v]) => `${k} = ${displayValue(v, depth + 1)}`);
       return `{${fields.join('; ')}}`;
     }
     case 'array':
-      return `[|${val.elements.map(e => displayValue(e, depth + 1)).join('; ')}|]`;
+      return `[|${joinItems(val.elements, depth)}|]`;
+    case 'hashtbl': return '<abstr>';
     default: return '<unknown>';
   }
 }

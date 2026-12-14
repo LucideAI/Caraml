@@ -1,0 +1,6 @@
+let () = print_endline (try string_of_int (1 / 0) with Division_by_zero -> "div")
+let () = print_endline (try string_of_int (List.hd []) with Failure s -> s)
+let () = print_endline (try List.assoc 3 [(1, "a")] with Not_found -> "nf")
+let () = print_endline (try string_of_int (int_of_string "x") with Failure s -> s)
+let () = print_endline (try string_of_int [| 1 |].(5) with Invalid_argument s -> s)
+let () = print_endline (try string_of_int (List.find (fun x -> x > 1) [1]) with Not_found -> "nf2")

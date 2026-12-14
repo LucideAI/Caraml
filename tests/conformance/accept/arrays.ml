@@ -1,0 +1,19 @@
+let a = [| 1; 2; 3 |]
+let () = a.(1) <- 20
+let () = print_int (a.(0) + a.(1) + a.(2)); print_newline ()
+let b = Array.make 4 0
+let () = for i = 0 to Array.length b - 1 do b.(i) <- i * i done
+let () = Array.iter (fun x -> print_int x; print_char ' ') b; print_newline ()
+let () = print_int (Array.fold_left (+) 0 b); print_newline ()
+let c = Array.map (fun x -> x + 1) b
+let () = print_int c.(3); print_newline ()
+let d = Array.init 3 (fun i -> i * 10)
+let () = print_endline (String.concat "," (List.map string_of_int (Array.to_list d)))
+let e = Array.of_list [7; 8]
+let () = print_int (Array.length e + e.(1)); print_newline ()
+let m = Array.make_matrix 2 3 0
+let () = m.(1).(2) <- 5
+let () = print_int (m.(1).(2) + m.(0).(2)); print_newline ()
+let () = Array.iteri (fun i x -> print_int (i + x)) d; print_newline ()
+let f = Array.copy a
+let () = f.(0) <- 99; print_int a.(0); print_newline ()

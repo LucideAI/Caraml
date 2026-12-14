@@ -1,0 +1,28 @@
+# Cases of the conformance corpus that the browser interpreter does not pass yet.
+# One case per line. The suite fails when a listed case starts passing, so this
+# file can only shrink: remove a line when you fix its case.
+
+# Language features that are not implemented.
+accept/functor
+accept/set_make               # needs functors (Set.Make)
+accept/labelled_args          # ~label and ?optional arguments
+accept/polymorphic_variants
+accept/lazy_values
+
+# Integers are IEEE doubles instead of OCaml's 63-bit integers.
+accept/int63
+
+# Non-tail recursion deeper than the JavaScript stack (tail calls are fine).
+accept/deep_recursion
+
+# Ill-typed programs: rejecting them needs the static type checker.
+reject/apply_non_function
+reject/condition_not_bool
+reject/heterogeneous_list
+reject/if_branches_differ
+reject/match_arms_differ
+reject/missing_record_field
+reject/occurs_check
+reject/unbound_in_dead_branch
+reject/unknown_constructor
+reject/wrong_argument_type

@@ -1,0 +1,9 @@
+let ( +! ) a b = a * 10 + b
+let () = print_int (1 +! 2 +! 3); print_newline ()
+let ( |>> ) x f = f (f x)
+let () = print_int (3 |>> succ); print_newline ()
+let ( <+> ) (a, b) (c, d) = (a + c, b + d)
+let (x, y) = (1, 2) <+> (3, 4)
+let () = print_int x; print_int y; print_newline ()
+let ( ^^ ) s n = String.concat "" (List.init n (fun _ -> s))
+let () = print_endline ("ab" ^^ 3)

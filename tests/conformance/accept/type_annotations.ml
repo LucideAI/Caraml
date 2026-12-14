@@ -1,0 +1,12 @@
+let f (x : int) : int = x + 1
+let g : int -> int = fun x -> x * 2
+let h (a : int) (b : string) : string = string_of_int a ^ b
+let (n : int) = 5
+let l : int list = [1; 2]
+let k = (f 1 : int)
+let pairs : (int * string) list = [(1, "a")]
+let opt : int option = Some 3
+let apply (f : int -> int) (x : int) = f x
+let () = print_int (f 1 + g 2 + n + List.length l + k + List.length pairs + apply g 1); print_newline ()
+let () = print_endline (h 1 "x")
+let () = match opt with Some v -> print_int v; print_newline () | None -> ()

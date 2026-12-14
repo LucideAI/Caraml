@@ -1,0 +1,11 @@
+let print_list l = print_endline (String.concat ";" (List.map string_of_int l))
+let l = 1 :: 2 :: [3; 4]
+let () = print_list l
+let () = print_list (l @ [5; 6])
+let () = print_int (List.length l); print_newline ()
+let () = print_int (List.hd l + List.nth l 2); print_newline ()
+let () = print_list (List.tl l)
+let () = print_list (List.rev l)
+let () = print_list []
+let () = print_list (0 :: l @ [9])
+let () = print_endline (string_of_bool (List.mem 3 l && not (List.mem 7 l)))

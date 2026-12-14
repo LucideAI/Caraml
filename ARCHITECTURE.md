@@ -21,12 +21,19 @@ flowchart LR
 
 The interpreter under `src/interpreter/` is implemented specifically for Caraml:
 
-1. `lexer.ts` converts OCaml source into position-aware tokens.
-2. `parser.ts` builds an AST for expressions, declarations, patterns, records, arrays, references, exceptions, and control flow.
-3. `evaluator.ts` evaluates closures in lexical environments and maintains a pedagogical stack, heap, and type-definition view.
-4. `display.ts` formats runtime values using OCaml-like notation.
+1. `lexer.ts` converts OCaml source into tokens that carry their full source span. Operators follow OCaml's longest-match rule, so user-defined operators such as `>>=` lex as one token.
+2. `parser.ts` is a recursive-descent parser. Infix operators are parsed by precedence climbing, with the precedence and associativity OCaml derives from an operator's first character. It produces a typed AST (`types.ts`) in which every node, pattern, and type expression records its location.
+3. `evaluator.ts` evaluates the AST in lexical environments and maintains the call stack, heap, and type definitions shown in the memory view. Tail positions are evaluated in a loop rather than by recursion, so tail-recursive OCaml functions run in constant JavaScript stack.
+4. `stdlib.ts` provides the supported part of the standard library (`List`, `Array`, `String`, `Char`, `Option`, `Hashtbl`, `Printf`, `Buffer`, `Queue`, `Stack`, and the core `Stdlib` functions).
+5. `format.ts` and `display.ts` reproduce OCaml's text output: float printing, `Printf` conversions, and the toplevel's notation for values and types.
 
-Execution is bounded by a step limit, a wall-clock limit, and a configurable recursion depth. Errors are returned as structured editor diagnostics rather than thrown through the React tree.
+Supported language: `let` and `let rec ... and`, pattern matching (or-patterns, `as`, guards, records, ranges), algebraic data types and records with mutable fields, references, arrays, loops, exceptions, user-defined operators, and modules (`struct`, `open`, local opens). Functors, labelled arguments, polymorphic variants, lazy values, objects, and static type checking are not implemented; integers are IEEE doubles rather than 63-bit integers.
+
+Execution is bounded by a step limit, a wall-clock limit, and a configurable recursion depth. Non-tail recursion is also bounded by the JavaScript stack. Errors are returned as structured editor diagnostics with a line and column rather than thrown through the React tree.
+
+### Conformance corpus
+
+`tests/conformance` holds OCaml programs with the output expected from the reference implementation (`accept/`) and ill-typed programs that must be refused (`reject/`). `src/interpreter/conformance.test.ts` runs every case; `known-failures.txt` lists the cases that do not pass yet and acts as a ratchet. `scripts/conformance-oracle.mjs` replays the corpus through a real `ocaml` in CI, so the expected outputs describe OCaml rather than this interpreter.
 
 ## Native toolchain
 

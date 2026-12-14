@@ -1,0 +1,11 @@
+let x = 5
+let () = print_int (-x); print_newline ()
+let () = print_int (3 - -2); print_newline ()
+let () = print_int (- 2 * 3); print_newline ()
+let f n = n + 1
+let () = print_int (f (-1)); print_newline ()
+let () = print_int (x - 1); print_int (x -1); print_newline ()
+let () = print_float (-. 1.5); print_float (-2.5); print_newline ()
+let l = [-1; -2]
+let () = print_int (List.fold_left (+) 0 l); print_newline ()
+let () = print_int (match -3 with -3 -> 1 | _ -> 0); print_newline ()

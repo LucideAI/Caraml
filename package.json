@@ -30,6 +30,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "conformance": "vitest run src/interpreter/conformance.test.ts && node scripts/conformance-report.mjs",
+    "conformance:oracle": "node scripts/conformance-oracle.mjs",
     "check": "npm run typecheck && npm test && npm run build",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",

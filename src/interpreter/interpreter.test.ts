@@ -50,9 +50,26 @@ describe('browser OCaml interpreter', () => {
 
   it('stops runaway recursion', () => {
     const result = interpret(
-      'let rec loop n = loop (n + 1)\nlet result = loop 0',
+      'let rec loop n = 1 + loop (n + 1)\nlet result = loop 0',
       { maxRecursionDepth: 25 }
     );
     expect(result.errors[0]?.message).toMatch(/recursion/i);
+  });
+
+  it('runs tail calls in constant stack and stops infinite loops', () => {
+    const counted = interpret(
+      'let rec count n acc = if n = 0 then acc else count (n - 1) (acc + 1)\nlet result = count 200000 0',
+      { maxRecursionDepth: 25 }
+    );
+    expect(counted.errors).toEqual([]);
+    expect(counted.values.find((value) => value.name === 'result')?.value).toBe('200000');
+
+    const endless = interpret('let rec loop n = loop (n + 1)\nlet result = loop 0', { maxSteps: 100_000 });
+    expect(endless.errors[0]?.message).toMatch(/infinite loop/i);
+  });
+
+  it('keeps closures bound to the definitions they captured', () => {
+    const source = 'let x = 5\nlet f () = x\nlet x = 6\nlet result = f () + x';
+    expect(valueOf(source, 'result')?.value).toBe('11');
   });
 });

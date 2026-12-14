@@ -1,0 +1,8 @@
+let () = print_int (40 + 2); print_newline ()
+let () = print_int (7 / 2); print_newline ()
+let () = print_int (-7 / 2); print_newline ()
+let () = print_int (-7 mod 3); print_newline ()
+let () = print_int (2 * 3 + 4 * 5 - 6); print_newline ()
+let () = print_int (abs (-5) + succ 1 + pred 1); print_newline ()
+let () = print_int (min 3 4 + max 3 4); print_newline ()
+let () = print_int (2 - 3 - 4); print_newline ()

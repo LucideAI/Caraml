@@ -1,0 +1,24 @@
+let print_list l = print_endline (String.concat ";" (List.map string_of_int l))
+let l = [5; 3; 8; 1; 4]
+let () = print_list (List.map (fun x -> x * x) l)
+let () = print_list (List.filter (fun x -> x mod 2 = 0) l)
+let () = print_int (List.fold_left (fun acc x -> acc + x) 0 l); print_newline ()
+let () = print_list (List.fold_right (fun x acc -> x :: acc) l [])
+let () = print_list (List.sort compare l)
+let () = print_list (List.sort (fun a b -> compare b a) l)
+let () = print_endline (string_of_bool (List.exists (fun x -> x > 7) l))
+let () = print_endline (string_of_bool (List.for_all (fun x -> x > 1) l))
+let () = print_list (List.init 5 (fun i -> i * 2))
+let () = print_list (List.mapi (fun i x -> i + x) l)
+let () = List.iteri (fun i x -> print_string (string_of_int (i * x) ^ " ")) l; print_newline ()
+let () = print_int (List.find (fun x -> x > 4) l); print_newline ()
+let () = print_list (List.concat [[1; 2]; [3]; []; [4]])
+let () = print_list (List.flatten [[1]; [2; 3]])
+let (small, big) = List.partition (fun x -> x < 4) l
+let () = print_list small; print_list big
+let () = print_endline (List.assoc 2 [(1, "one"); (2, "two")])
+let (xs, ys) = List.split [(1, 10); (2, 20)]
+let () = print_list xs; print_list ys
+let () = print_list (List.map (fun (a, b) -> a + b) (List.combine [1; 2] [3; 4]))
+let () = print_list (List.filter_map (fun x -> if x > 3 then Some (x * 10) else None) l)
+let () = print_list (List.append [1] [2])

@@ -2,6 +2,28 @@
 
 All notable changes to Caraml are documented here. The project follows semantic versioning.
 
+## [Unreleased]
+
+### Added
+
+- Conformance corpus (`tests/conformance`) with a score reported by `npm run conformance` and in CI, and a CI job that checks the expected outputs against the reference `ocaml`.
+- Parser support for `let rec ... and`, operator sections such as `( + )`, user-defined operators, `match a, b with`, pattern bindings (`let (a, b) = ...`), `as` and or-patterns, record patterns and `{ r with ... }`, mutable record fields, `s.[i]`, character ranges, type annotations, `assert`, and modules (`struct`, `open`, `M.(...)`).
+- Standard library: `compare`, `incr`, `decr`, `Printf.sprintf` with widths and precisions, `Hashtbl`, `Option`, `Buffer`, `Queue`, `Stack`, and many more `List`, `Array`, and `String` functions.
+- Source spans (line and column) on every AST node; editor diagnostics now point at the faulty expression.
+
+### Changed
+
+- The interpreter's lexer, parser, and AST were rewritten; type expressions are parsed into an AST instead of being kept as strings.
+- Lists are immutable cons cells, so `x :: l` is O(1).
+- Calls in tail position no longer consume stack.
+- Operator precedence, float printing, and `Printf` output now match OCaml.
+
+### Fixed
+
+- A closure now keeps the definition it captured when a top-level name is rebound.
+- `a.field <- v` assigns the field instead of being read as a comparison.
+- Built-in failures (`List.hd []`, division by zero, out-of-bounds access) raise OCaml exceptions that `try ... with` can catch.
+
 ## [1.0.0] - 2026-07-18
 
 ### Added

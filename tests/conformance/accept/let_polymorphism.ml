@@ -1,0 +1,9 @@
+let id x = x
+let () = print_int (id 1); print_endline (id "a")
+let pair x y = (x, y)
+let (a, b) = pair 1 "one"
+let () = print_int a; print_endline b
+let rec len = function [] -> 0 | _ :: t -> 1 + len t
+let () = print_int (len [1; 2] + len ["a"]); print_newline ()
+let apply f x = f x
+let () = print_endline (apply string_of_int 7 ^ apply (fun s -> s ^ "!") "hi")
