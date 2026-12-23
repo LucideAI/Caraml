@@ -10,7 +10,9 @@ flowchart LR
   Runner --> Browser[TypeScript OCaml interpreter]
   Browser --> Lexer[Lexer]
   Lexer --> Parser[Parser and AST]
-  Parser --> Evaluator[Evaluator and memory model]
+  Parser --> Checker[Type checker]
+  Checker --> VM[Bytecode compiler and virtual machine]
+  VM --> Debugger[Debugger and memory graph]
   Runner --> API[Express API]
   API --> Tools[OCaml / Merlin / OCamlFormat]
   API --> DB[(SQLite)]
@@ -24,13 +26,27 @@ The interpreter under `src/interpreter/` is implemented specifically for Caraml:
 1. `lexer.ts` converts OCaml source into tokens that carry their full source span. Operators follow OCaml's longest-match rule, so user-defined operators such as `>>=` lex as one token.
 2. `parser.ts` is a recursive-descent parser. Infix operators are parsed by precedence climbing, with the precedence and associativity OCaml derives from an operator's first character. It produces a typed AST (`types.ts`) in which every node, pattern, and type expression records its location.
 3. `typechecker.ts` infers the type of every expression before anything runs (see below).
-4. `evaluator.ts` evaluates the AST in lexical environments and maintains the call stack, heap, and type definitions shown in the memory view. Tail positions are evaluated in a loop rather than by recursion, so tail-recursive OCaml functions run in constant JavaScript stack.
-5. `stdlib.ts` provides the supported part of the standard library (`List`, `Array`, `String`, `Char`, `Option`, `Hashtbl`, `Printf`, `Buffer`, `Queue`, `Stack`, and the core `Stdlib` functions). Each built-in declares its OCaml type, which is the single source the type checker reads.
+4. `compiler.ts` turns the AST into the instructions of `opcodes.ts`, and `vm.ts` runs them (see below).
+5. `stdlib.ts` provides the supported part of the standard library (`List`, `Array`, `String`, `Char`, `Option`, `Hashtbl`, `Printf`, `Buffer`, `Queue`, `Stack`, and the core `Stdlib` functions). Each built-in declares its OCaml type, which is the single source the type checker reads. Functions that call back into OCaml, such as `List.map`, are generators.
 6. `format.ts` and `display.ts` reproduce OCaml's text output: float printing, `Printf` conversions, and the toplevel's notation for values and types.
 
 Supported language: `let` and `let rec ... and`, pattern matching (or-patterns, `as`, guards, records, ranges), algebraic data types and records with mutable fields, references, arrays, loops, exceptions, user-defined operators, and modules (`struct`, `open`, local opens). Functors, labelled arguments, polymorphic variants, lazy values, and objects are not implemented; module signatures are parsed but not checked; integers are IEEE doubles rather than 63-bit integers.
 
-Execution is bounded by a step limit, a wall-clock limit, and a configurable recursion depth. Non-tail recursion is also bounded by the JavaScript stack. Errors are returned as structured editor diagnostics with a line and column rather than thrown through the React tree.
+### Compiler and virtual machine
+
+The machine is a stack machine in the spirit of OCaml's own bytecode. The compiler resolves every name once, to a stack slot, a closure index, or the index of a top-level value, and knows the height of the stack at each instruction: a `let` leaves its value where it was computed.
+
+- **Explicit state.** Values, call frames, and exception handlers live in arrays, never in the JavaScript call stack. Recursion depth is a setting (one million calls by default) and tail calls reuse their frame.
+- **Callbacks without nesting.** A built-in that calls an OCaml function yields the call to the machine and is resumed with its result, so `List.fold_left` inside `List.fold_left` consumes no JavaScript stack.
+- **Pausing.** Calls and loop iterations consume fuel. When it runs out the machine returns to its caller, which can check the clock, handle messages, and resume it.
+
+`worker.ts` hosts the interpreter in a Web Worker. `session.ts` runs programs in slices of 30 ms, streams their output, and handles stop requests in between; `services/interpreter.ts` is the page's side. A program stopped by the user still reports what it printed and computed. Execution is also bounded by a wall-clock limit, the recursion depth, and the size of the output. Errors are returned as structured diagnostics with a line and column rather than thrown through the React tree.
+
+### Debugger and memory graph
+
+For step-by-step execution the program is compiled with `Step` instructions, which normal runs do not contain. `debugger.ts` goes forward by resuming the machine, and backward by running the program again from the start and stopping earlier. A run is deterministic because the seed of `Random` and the readings of the clock are replayed, so nothing has to be recorded while the program runs.
+
+`snapshot.ts` describes the memory at a step: the variables of each frame and the blocks reachable from them, laid out as OCaml does (`Node (l, v, r)` is one block of three fields, constant constructors are immediate). Comparing two snapshots gives the changes to highlight. `utils/memoryLayout.ts` places the graph: lists run horizontally, trees grow downwards.
 
 ### Static type checker
 

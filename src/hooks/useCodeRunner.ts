@@ -1,11 +1,8 @@
 import { useCallback, useRef, useEffect } from 'react';
 import { useStore } from '../store';
 import { api } from '../services/api';
-import { interpret } from '../interpreter';
+import { runInWorker, stopRun } from '../services/interpreter';
 import { isAbortError } from '../utils/errors';
-import type { MemoryState } from '../types';
-
-const EMPTY_MEMORY: MemoryState = { stack: [], heap: [], environment: [], typeDefinitions: [] };
 
 /**
  * Shared hook that encapsulates the run-code logic used by IDEPage,
@@ -15,106 +12,47 @@ const EMPTY_MEMORY: MemoryState = { stack: [], heap: [], environment: [], typeDe
  *                   (called at run-time so it always reads the latest value)
  */
 export function useCodeRunner(getCode: () => string | null) {
-  const {
-    setExecutionResult, setIsRunning,
-  } = useStore();
+  const { setExecutionResult, setIsRunning, setLiveOutput, startDebug, stopDebug } = useStore();
 
   const runAbortRef = useRef<AbortController | null>(null);
-  const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const runSeqRef = useRef(0);
 
+  const cancel = useCallback(() => {
+    runSeqRef.current += 1;
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
+    stopRun();
+  }, []);
+
   // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      runSeqRef.current += 1;
-      if (runAbortRef.current) {
-        runAbortRef.current.abort();
-        runAbortRef.current = null;
-      }
-      if (fallbackTimerRef.current) {
-        clearTimeout(fallbackTimerRef.current);
-        fallbackTimerRef.current = null;
-      }
-      setIsRunning(false);
-    };
-  }, [setIsRunning]);
+  useEffect(() => () => {
+    cancel();
+    stopDebug();
+    setIsRunning(false);
+  }, [cancel, stopDebug, setIsRunning]);
 
   const handleRun = useCallback(async () => {
     const code = getCode();
     if (!code) return;
 
-    // Cancel any in-flight run
-    if (runAbortRef.current) {
-      runAbortRef.current.abort();
-      runAbortRef.current = null;
-    }
-    if (fallbackTimerRef.current) {
-      clearTimeout(fallbackTimerRef.current);
-      fallbackTimerRef.current = null;
-    }
-
-    const runSeq = ++runSeqRef.current;
+    cancel();
+    stopDebug();
+    const runSeq = runSeqRef.current;
+    const isCurrent = () => runSeqRef.current === runSeq;
     setIsRunning(true);
 
-    const caps = useStore.getState().capabilities;
-    const { maxRecursionDepth } = useStore.getState();
-    const evalOpts = { maxRecursionDepth };
+    const { capabilities, maxRecursionDepth } = useStore.getState();
 
-    let controller: AbortController | null = null;
-
-    const finalizeIfCurrent = () => {
-      if (runSeqRef.current === runSeq) {
-        setIsRunning(false);
-      }
-    };
-
-    const scheduleFallback = () => {
-      fallbackTimerRef.current = setTimeout(() => {
-        if (runSeqRef.current !== runSeq) return;
-        try {
-          const result = interpret(code, evalOpts);
-          setExecutionResult({ ...result, source: 'browser' });
-        } catch (err: unknown) {
-          if (runSeqRef.current !== runSeq) return;
-          setExecutionResult({
-            output: '',
-            values: [],
-            errors: [{ line: 0, column: 0, message: err instanceof Error ? err.message : 'Unknown error' }],
-            memoryState: EMPTY_MEMORY,
-            executionTimeMs: 0,
-            source: 'browser',
-          });
-        } finally {
-          if (fallbackTimerRef.current) {
-            clearTimeout(fallbackTimerRef.current);
-            fallbackTimerRef.current = null;
-          }
-          finalizeIfCurrent();
-        }
-      }, 10);
-    };
-
-    try {
-      if (caps.ocaml) {
-        controller = new AbortController();
-        runAbortRef.current = controller;
+    if (capabilities.ocaml) {
+      const controller = new AbortController();
+      runAbortRef.current = controller;
+      try {
         const toplevelResult = await api.runToplevel(code, controller.signal);
-
-        if (runAbortRef.current === controller) {
-          runAbortRef.current = null;
-        }
-        if (runSeqRef.current !== runSeq) return;
-
+        if (!isCurrent()) return;
         if (toplevelResult.backend) {
-          // Also run the browser interpreter for memory visualization
-          let memoryState: MemoryState = EMPTY_MEMORY;
-          try {
-            const localResult = interpret(code, evalOpts);
-            memoryState = localResult.memoryState;
-          } catch {
-            // Memory visualization is best-effort
-          }
-
+          // The browser interpreter also runs, for the memory view.
+          const { memoryState } = await runInWorker(code, { maxRecursionDepth });
+          if (!isCurrent()) return;
           setExecutionResult({
             output: toplevelResult.output || '',
             values: toplevelResult.values || [],
@@ -123,24 +61,43 @@ export function useCodeRunner(getCode: () => string | null) {
             executionTimeMs: toplevelResult.executionTimeMs || 0,
             source: 'server',
           });
-          finalizeIfCurrent();
+          setIsRunning(false);
           return;
         }
+      } catch (err: unknown) {
+        if (isAbortError(err)) return;
       }
-
-      if (runSeqRef.current !== runSeq) return;
-      scheduleFallback();
-    } catch (err: unknown) {
-      if (runAbortRef.current === controller) {
-        runAbortRef.current = null;
-      }
-      if (isAbortError(err)) {
-        return;
-      }
-      if (runSeqRef.current !== runSeq) return;
-      scheduleFallback();
+      if (!isCurrent()) return;
+      runAbortRef.current = null;
     }
-  }, [getCode, setExecutionResult, setIsRunning]);
 
-  return { handleRun };
+    const result = await runInWorker(code, {
+      maxRecursionDepth,
+      onOutput: (output) => { if (isCurrent()) setLiveOutput(output); },
+    });
+    if (!isCurrent()) return;
+    setExecutionResult({ ...result, source: 'browser' });
+    setIsRunning(false);
+  }, [getCode, cancel, stopDebug, setExecutionResult, setIsRunning, setLiveOutput]);
+
+  /** Stops the program; what it printed and computed so far is shown. */
+  const handleStop = useCallback(() => {
+    if (runAbortRef.current) {
+      cancel();
+      setIsRunning(false);
+    } else {
+      stopRun();
+    }
+  }, [cancel, setIsRunning]);
+
+  /** Starts running the program step by step. */
+  const handleDebug = useCallback(() => {
+    const code = getCode();
+    if (!code) return;
+    cancel();
+    setIsRunning(false);
+    void startDebug(code);
+  }, [getCode, cancel, setIsRunning, startDebug]);
+
+  return { handleRun, handleStop, handleDebug };
 }

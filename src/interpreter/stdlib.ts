@@ -1,5 +1,5 @@
-import { Environment, FALSE, NIL, TRUE, UNIT, listFromArray, listToArray } from './types';
-import type { Value, VArray, VBuiltin, VHashtbl, VList, VRef } from './types';
+import { FALSE, NIL, TRUE, UNIT, listFromArray, listToArray } from './types';
+import type { Callback, Value, VArray, VHashtbl, VList, VRef } from './types';
 import {
   FormatError, countFormatArgs, escapeString, parseFormat, renderFormat, stringOfFloat,
 } from './format';
@@ -24,7 +24,10 @@ export interface Runtime {
   allocArray(elements: Value[]): VArray;
   allocHashtbl(): VHashtbl;
   display(value: Value): string;
-  apply(func: Value, ...args: Value[]): Value;
+  random(): number;
+  seedRandom(seed: number): void;
+  /** Seconds, for `Sys.time`. */
+  clock(): number;
   compare(a: Value, b: Value, equality?: boolean): number;
   primitive(op: string, a: Value, b: Value): Value | undefined;
 }
@@ -38,16 +41,22 @@ const pair = (a: Value, b: Value): Value => ({ tag: 'tuple', elements: [a, b] })
 const some = (value: Value): Value => ({ tag: 'constructor', name: 'Some', value });
 const NONE: Value = { tag: 'constructor', name: 'None' };
 
-/**
- * Binds the standard library in `env` and returns the OCaml type of every
- * binding, which is what the type checker reads.
- */
-export function installStdlib(env: Environment, rt: Runtime): Map<string, string> {
+export interface Stdlib {
+  values: Map<string, Value>;
+  /** The OCaml type of every value, which is what the type checker reads. */
+  types: Map<string, string>;
+}
+
+export function createStdlib(rt: Runtime): Stdlib {
+  const env = new Map<string, Value>();
   const types = new Map<string, string>();
-  const builtin = (type: string, arity: number, fn: (args: Value[]) => Value): VBuiltin =>
-    ({ tag: 'builtin', name: type, arity, fn, applied: [] });
   const def = (name: string, type: string, arity: number, fn: (args: Value[]) => Value): void => {
-    env.set(name, builtin(type, arity, fn));
+    env.set(name, { tag: 'builtin', label: name, name: type, arity, calls: false, fn, applied: [] });
+    types.set(name, type);
+  };
+  /** Defines a function that calls OCaml functions: `yield [f, x]` is the result of `f x`. */
+  const defCalling = (name: string, type: string, arity: number, fn: (args: Value[]) => Callback): void => {
+    env.set(name, { tag: 'builtin', label: name, name: type, arity, calls: true, fn, applied: [] });
     types.set(name, type);
   };
   const constant = (name: string, type: string, value: Value): void => {
@@ -60,7 +69,7 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
   };
 
   // ── Argument checks ─────────────────────────────────────────────────────
-  // There is no static type checker yet, so built-ins check their arguments.
+  // The type checker guarantees these; they also give TypeScript the variants.
   const mismatch = (who: string, expected: string, v: Value): never =>
     rt.fail(`Type error: ${who} expects ${expected}, but received ${rt.display(v)}`);
   const toInt = (v: Value, who: string): number => (v.tag === 'int' ? v.value : mismatch(who, 'an int', v));
@@ -74,7 +83,7 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
   const toTable = (v: Value, who: string): VHashtbl => (v.tag === 'hashtbl' ? v : mismatch(who, 'a hash table', v));
   const toPair = (v: Value, who: string): [Value, Value] =>
     (v.tag === 'tuple' && v.elements.length === 2 ? [v.elements[0], v.elements[1]] : mismatch(who, 'a pair', v));
-  const test = (f: Value, ...args: Value[]): boolean => toBool(rt.apply(f, ...args), 'a predicate');
+  const holds = (result: Value): boolean => toBool(result, 'a predicate');
   const invalidArg = (message: string): never => rt.raise('Invalid_argument', str(message));
   const failure = (message: string): never => rt.raise('Failure', str(message));
 
@@ -93,8 +102,8 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
   def('||', 'bool -> bool -> bool', 2, ([a, b]) => bool(toBool(a, '||') || toBool(b, '||')));
   def('~-', 'int -> int', 1, ([a]) => int(-toInt(a, '~-')));
   def('~-.', 'float -> float', 1, ([a]) => float(-toFloat(a, '~-.')));
-  def('|>', "'a -> ('a -> 'b) -> 'b", 2, ([x, f]) => rt.apply(f, x));
-  def('@@', "('a -> 'b) -> 'a -> 'b", 2, ([f, x]) => rt.apply(f, x));
+  defCalling('|>', "'a -> ('a -> 'b) -> 'b", 2, function* ([x, f]) { return yield [f, x]; });
+  defCalling('@@', "('a -> 'b) -> 'a -> 'b", 2, function* ([f, x]) { return yield [f, x]; });
 
   // ── References ──────────────────────────────────────────────────────────
   const toRef = (v: Value, who: string): VRef => (v.tag === 'ref' ? v : mismatch(who, 'a reference', v));
@@ -134,21 +143,25 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
   def('read_line', 'unit -> string', 1, () => rt.raise('End_of_file'));
   def('read_int', 'unit -> int', 1, () => rt.raise('End_of_file'));
 
+  /** The function behind `printf`: applied to a format, it takes the arguments the format asks for. */
+  const formatter = (name: string, type: string, emit: (text: string) => Value) => ([format]: Value[]): Value => {
+    const guard = <T>(run: () => T): T => {
+      try {
+        return run();
+      } catch (e) {
+        if (e instanceof FormatError) return rt.fail(e.message);
+        throw e;
+      }
+    };
+    const pieces = guard(() => parseFormat(toStr(format, name)));
+    const finish = (args: Value[]) => emit(guard(() => renderFormat(pieces, args as PrintfArg[])));
+    const arity = countFormatArgs(pieces);
+    if (arity === 0) return finish([]);
+    return { tag: 'builtin', label: name, name: type, arity, calls: false, fn: finish, applied: [] };
+  };
   const printf = (name: string, type: string, emit: (text: string) => Value) =>
-    def(name, type, 1, ([format]) => {
-      const guard = <T>(run: () => T): T => {
-        try {
-          return run();
-        } catch (e) {
-          if (e instanceof FormatError) return rt.fail(e.message);
-          throw e;
-        }
-      };
-      const pieces = guard(() => parseFormat(toStr(format, name)));
-      const finish = (args: Value[]) => emit(guard(() => renderFormat(pieces, args as PrintfArg[])));
-      const count = countFormatArgs(pieces);
-      return count === 0 ? finish([]) : builtin(type, count, finish);
-    });
+    def(name, type, 1, formatter(name, type, emit));
+  const printText = (text: string): Value => (rt.print(text), UNIT);
   // Output channels all write to the console.
   constant('stdout', 'out_channel', { tag: 'constructor', name: '<stdout>' });
   constant('stderr', 'out_channel', { tag: 'constructor', name: '<stderr>' });
@@ -156,11 +169,11 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
   def('flush_all', 'unit -> unit', 1, () => UNIT);
   def('output_string', 'out_channel -> string -> unit', 2, ([, s]) => (rt.print(toStr(s, 'output_string')), UNIT));
   def('Printf.fprintf', "out_channel -> ('a, out_channel, unit) format -> 'a", 2, ([, format]) =>
-    rt.apply(env.get('Printf.printf')!, format));
-  printf('Printf.printf', "('a, out_channel, unit) format -> 'a", (text) => (rt.print(text), UNIT));
-  printf('Printf.eprintf', "('a, out_channel, unit) format -> 'a", (text) => (rt.print(text), UNIT));
+    formatter('Printf.fprintf', "('a, out_channel, unit) format -> 'a", printText)([format]));
+  printf('Printf.printf', "('a, out_channel, unit) format -> 'a", printText);
+  printf('Printf.eprintf', "('a, out_channel, unit) format -> 'a", printText);
   printf('Printf.sprintf', "('a, unit, string) format -> 'a", str);
-  printf('Format.printf', "('a, formatter, unit) format -> 'a", (text) => (rt.print(text), UNIT));
+  printf('Format.printf', "('a, formatter, unit) format -> 'a", printText);
   printf('Format.sprintf', "('a, unit, string) format -> 'a", str);
 
   // ── Conversions ─────────────────────────────────────────────────────────
@@ -283,19 +296,19 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
   alias('Bool.not', 'not');
   // ── Random and Sys ──────────────────────────────────────────────────────
   def('Random.self_init', 'unit -> unit', 1, () => UNIT);
-  def('Random.init', 'int -> unit', 1, () => UNIT);
+  def('Random.init', 'int -> unit', 1, ([n]) => (rt.seedRandom(toInt(n, 'Random.init')), UNIT));
   def('Random.int', 'int -> int', 1, ([n]) => {
     const bound = toInt(n, 'Random.int');
-    return bound <= 0 ? invalidArg('Random.int') : int(Math.floor(Math.random() * bound));
+    return bound <= 0 ? invalidArg('Random.int') : int(Math.floor(rt.random() * bound));
   });
-  def('Random.float', 'float -> float', 1, ([x]) => float(Math.random() * toFloat(x, 'Random.float')));
-  def('Random.bool', 'unit -> bool', 1, () => bool(Math.random() < 0.5));
-  def('Sys.time', 'unit -> float', 1, () => float(performance.now() / 1000));
+  def('Random.float', 'float -> float', 1, ([x]) => float(rt.random() * toFloat(x, 'Random.float')));
+  def('Random.bool', 'unit -> bool', 1, () => bool(rt.random() < 0.5));
+  def('Sys.time', 'unit -> float', 1, () => float(rt.clock()));
 
   def('Fun.id', "'a -> 'a", 1, ([x]) => x);
   def('Fun.const', "'a -> 'b -> 'a", 2, ([x]) => x);
-  def('Fun.flip', "('a -> 'b -> 'c) -> 'b -> 'a -> 'c", 3, ([f, a, b]) => rt.apply(f, b, a));
-  def('Fun.negate', "('a -> bool) -> 'a -> bool", 2, ([f, x]) => bool(!test(f, x)));
+  defCalling('Fun.flip', "('a -> 'b -> 'c) -> 'b -> 'a -> 'c", 3, function* ([f, a, b]) { return yield [f, b, a]; });
+  defCalling('Fun.negate', "('a -> bool) -> 'a -> bool", 2, function* ([f, x]) { return bool(!holds(yield [f, x])); });
 
   // ── Option ──────────────────────────────────────────────────────────────
   const optionOf = (v: Value, who: string): Value | undefined => {
@@ -307,17 +320,17 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
   def('Option.get', "'a option -> 'a", 1, ([o]) => optionOf(o, 'Option.get') ?? invalidArg('option is None'));
   def('Option.is_some', "'a option -> bool", 1, ([o]) => bool(optionOf(o, 'Option.is_some') !== undefined));
   def('Option.is_none', "'a option -> bool", 1, ([o]) => bool(optionOf(o, 'Option.is_none') === undefined));
-  def('Option.map', "('a -> 'b) -> 'a option -> 'b option", 2, ([f, o]) => {
+  defCalling('Option.map', "('a -> 'b) -> 'a option -> 'b option", 2, function* ([f, o]) {
     const v = optionOf(o, 'Option.map');
-    return v === undefined ? NONE : some(rt.apply(f, v));
+    return v === undefined ? NONE : some(yield [f, v]);
   });
-  def('Option.bind', "'a option -> ('a -> 'b option) -> 'b option", 2, ([o, f]) => {
+  defCalling('Option.bind', "'a option -> ('a -> 'b option) -> 'b option", 2, function* ([o, f]) {
     const v = optionOf(o, 'Option.bind');
-    return v === undefined ? NONE : rt.apply(f, v);
+    return v === undefined ? NONE : yield [f, v];
   });
-  def('Option.iter', "('a -> unit) -> 'a option -> unit", 2, ([f, o]) => {
+  defCalling('Option.iter', "('a -> unit) -> 'a option -> unit", 2, function* ([f, o]) {
     const v = optionOf(o, 'Option.iter');
-    if (v !== undefined) rt.apply(f, v);
+    if (v !== undefined) yield [f, v];
     return UNIT;
   });
   def('Option.join', "'a option option -> 'a option", 1, ([o]) => optionOf(o, 'Option.join') ?? NONE);
@@ -360,90 +373,132 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
   def('List.concat', "'a list list -> 'a list", 1, ([l]) =>
     listFromArray(toList(l, 'List.concat').flatMap((inner) => toList(inner, 'List.concat'))));
   alias('List.flatten', 'List.concat');
-  def('List.init', "int -> (int -> 'a) -> 'a list", 2, ([n, f]) => {
+  defCalling('List.init', "int -> (int -> 'a) -> 'a list", 2, function* ([n, f]) {
     const length = toInt(n, 'List.init');
     if (length < 0) return invalidArg('List.init');
     const items: Value[] = [];
-    for (let i = 0; i < length; i++) items.push(rt.apply(f, int(i)));
+    for (let i = 0; i < length; i++) items.push(yield [f, int(i)]);
     return listFromArray(items);
   });
-  def('List.map', "('a -> 'b) -> 'a list -> 'b list", 2, ([f, l]) =>
-    listFromArray(toList(l, 'List.map').map((x) => rt.apply(f, x))));
-  def('List.mapi', "(int -> 'a -> 'b) -> 'a list -> 'b list", 2, ([f, l]) =>
-    listFromArray(toList(l, 'List.mapi').map((x, i) => rt.apply(f, int(i), x))));
-  def('List.rev_map', "('a -> 'b) -> 'a list -> 'b list", 2, ([f, l]) =>
-    listFromArray(toList(l, 'List.rev_map').map((x) => rt.apply(f, x)).reverse()));
-  def('List.concat_map', "('a -> 'b list) -> 'a list -> 'b list", 2, ([f, l]) =>
-    listFromArray(toList(l, 'List.concat_map').flatMap((x) => toList(rt.apply(f, x), 'List.concat_map'))));
-  def('List.filter_map', "('a -> 'b option) -> 'a list -> 'b list", 2, ([f, l]) => {
+  defCalling('List.map', "('a -> 'b) -> 'a list -> 'b list", 2, function* ([f, l]) {
+    const items: Value[] = [];
+    for (const x of toList(l, 'List.map')) items.push(yield [f, x]);
+    return listFromArray(items);
+  });
+  defCalling('List.mapi', "(int -> 'a -> 'b) -> 'a list -> 'b list", 2, function* ([f, l]) {
+    const items: Value[] = [];
+    for (const x of toList(l, 'List.mapi')) items.push(yield [f, int(items.length), x]);
+    return listFromArray(items);
+  });
+  defCalling('List.rev_map', "('a -> 'b) -> 'a list -> 'b list", 2, function* ([f, l]) {
+    const items: Value[] = [];
+    for (const x of toList(l, 'List.rev_map')) items.push(yield [f, x]);
+    return listFromArray(items.reverse());
+  });
+  defCalling('List.concat_map', "('a -> 'b list) -> 'a list -> 'b list", 2, function* ([f, l]) {
+    const items: Value[] = [];
+    for (const x of toList(l, 'List.concat_map')) {
+      for (const y of toList(yield [f, x], 'List.concat_map')) items.push(y);
+    }
+    return listFromArray(items);
+  });
+  defCalling('List.filter_map', "('a -> 'b option) -> 'a list -> 'b list", 2, function* ([f, l]) {
     const items: Value[] = [];
     for (const x of toList(l, 'List.filter_map')) {
-      const result = optionOf(rt.apply(f, x), 'List.filter_map');
+      const result = optionOf(yield [f, x], 'List.filter_map');
       if (result !== undefined) items.push(result);
     }
     return listFromArray(items);
   });
-  def('List.iter', "('a -> unit) -> 'a list -> unit", 2, ([f, l]) => {
-    for (const x of toList(l, 'List.iter')) rt.apply(f, x);
+  defCalling('List.iter', "('a -> unit) -> 'a list -> unit", 2, function* ([f, l]) {
+    for (const x of toList(l, 'List.iter')) yield [f, x];
     return UNIT;
   });
-  def('List.iteri', "(int -> 'a -> unit) -> 'a list -> unit", 2, ([f, l]) => {
-    toList(l, 'List.iteri').forEach((x, i) => rt.apply(f, int(i), x));
+  defCalling('List.iteri', "(int -> 'a -> unit) -> 'a list -> unit", 2, function* ([f, l]) {
+    let i = 0;
+    for (const x of toList(l, 'List.iteri')) yield [f, int(i++), x];
     return UNIT;
   });
-  def('List.fold_left', "('acc -> 'a -> 'acc) -> 'acc -> 'a list -> 'acc", 3, ([f, init, l]) =>
-    toList(l, 'List.fold_left').reduce((acc, x) => rt.apply(f, acc, x), init));
-  def('List.fold_right', "('a -> 'acc -> 'acc) -> 'a list -> 'acc -> 'acc", 3, ([f, l, init]) =>
-    toList(l, 'List.fold_right').reduceRight((acc, x) => rt.apply(f, x, acc), init));
+  defCalling('List.fold_left', "('acc -> 'a -> 'acc) -> 'acc -> 'a list -> 'acc", 3, function* ([f, init, l]) {
+    let acc = init;
+    for (const x of toList(l, 'List.fold_left')) acc = yield [f, acc, x];
+    return acc;
+  });
+  defCalling('List.fold_right', "('a -> 'acc -> 'acc) -> 'a list -> 'acc -> 'acc", 3, function* ([f, l, init]) {
+    let acc = init;
+    for (const x of toList(l, 'List.fold_right').reverse()) acc = yield [f, x, acc];
+    return acc;
+  });
   const zip = (a: Value, b: Value, who: string): [Value, Value][] => {
     const xs = toList(a, who);
     const ys = toList(b, who);
     if (xs.length !== ys.length) return invalidArg(who);
     return xs.map((x, i) => [x, ys[i]]);
   };
-  def('List.map2', "('a -> 'b -> 'c) -> 'a list -> 'b list -> 'c list", 3, ([f, a, b]) =>
-    listFromArray(zip(a, b, 'List.map2').map(([x, y]) => rt.apply(f, x, y))));
-  def('List.iter2', "('a -> 'b -> unit) -> 'a list -> 'b list -> unit", 3, ([f, a, b]) => {
-    for (const [x, y] of zip(a, b, 'List.iter2')) rt.apply(f, x, y);
+  defCalling('List.map2', "('a -> 'b -> 'c) -> 'a list -> 'b list -> 'c list", 3, function* ([f, a, b]) {
+    const items: Value[] = [];
+    for (const [x, y] of zip(a, b, 'List.map2')) items.push(yield [f, x, y]);
+    return listFromArray(items);
+  });
+  defCalling('List.iter2', "('a -> 'b -> unit) -> 'a list -> 'b list -> unit", 3, function* ([f, a, b]) {
+    for (const [x, y] of zip(a, b, 'List.iter2')) yield [f, x, y];
     return UNIT;
   });
-  def('List.fold_left2', "('acc -> 'a -> 'b -> 'acc) -> 'acc -> 'a list -> 'b list -> 'acc", 4, ([f, init, a, b]) =>
-    zip(a, b, 'List.fold_left2').reduce((acc, [x, y]) => rt.apply(f, acc, x, y), init));
-  def('List.for_all2', "('a -> 'b -> bool) -> 'a list -> 'b list -> bool", 3, ([f, a, b]) =>
-    bool(zip(a, b, 'List.for_all2').every(([x, y]) => test(f, x, y))));
-  def('List.exists2', "('a -> 'b -> bool) -> 'a list -> 'b list -> bool", 3, ([f, a, b]) =>
-    bool(zip(a, b, 'List.exists2').some(([x, y]) => test(f, x, y))));
+  defCalling('List.fold_left2', "('acc -> 'a -> 'b -> 'acc) -> 'acc -> 'a list -> 'b list -> 'acc", 4, function* ([f, init, a, b]) {
+    let acc = init;
+    for (const [x, y] of zip(a, b, 'List.fold_left2')) acc = yield [f, acc, x, y];
+    return acc;
+  });
+  defCalling('List.for_all2', "('a -> 'b -> bool) -> 'a list -> 'b list -> bool", 3, function* ([f, a, b]) {
+    for (const [x, y] of zip(a, b, 'List.for_all2')) if (!holds(yield [f, x, y])) return FALSE;
+    return TRUE;
+  });
+  defCalling('List.exists2', "('a -> 'b -> bool) -> 'a list -> 'b list -> bool", 3, function* ([f, a, b]) {
+    for (const [x, y] of zip(a, b, 'List.exists2')) if (holds(yield [f, x, y])) return TRUE;
+    return FALSE;
+  });
   def('List.combine', "'a list -> 'b list -> ('a * 'b) list", 2, ([a, b]) =>
     listFromArray(zip(a, b, 'List.combine').map(([x, y]) => pair(x, y))));
   def('List.split', "('a * 'b) list -> 'a list * 'b list", 1, ([l]) => {
     const pairs = toList(l, 'List.split').map((p) => toPair(p, 'List.split'));
     return pair(listFromArray(pairs.map((p) => p[0])), listFromArray(pairs.map((p) => p[1])));
   });
-  def('List.filter', "('a -> bool) -> 'a list -> 'a list", 2, ([f, l]) =>
-    listFromArray(toList(l, 'List.filter').filter((x) => test(f, x))));
+  defCalling('List.filter', "('a -> bool) -> 'a list -> 'a list", 2, function* ([f, l]) {
+    const items: Value[] = [];
+    for (const x of toList(l, 'List.filter')) if (holds(yield [f, x])) items.push(x);
+    return listFromArray(items);
+  });
   alias('List.find_all', 'List.filter');
-  def('List.partition', "('a -> bool) -> 'a list -> 'a list * 'a list", 2, ([f, l]) => {
+  defCalling('List.partition', "('a -> bool) -> 'a list -> 'a list * 'a list", 2, function* ([f, l]) {
     const yes: Value[] = [];
     const no: Value[] = [];
-    for (const x of toList(l, 'List.partition')) (test(f, x) ? yes : no).push(x);
+    for (const x of toList(l, 'List.partition')) (holds(yield [f, x]) ? yes : no).push(x);
     return pair(listFromArray(yes), listFromArray(no));
   });
-  def('List.find', "('a -> bool) -> 'a list -> 'a", 2, ([f, l]) =>
-    toList(l, 'List.find').find((x) => test(f, x)) ?? rt.raise('Not_found'));
-  def('List.find_opt', "('a -> bool) -> 'a list -> 'a option", 2, ([f, l]) => {
-    const found = toList(l, 'List.find_opt').find((x) => test(f, x));
-    return found === undefined ? NONE : some(found);
+  defCalling('List.find', "('a -> bool) -> 'a list -> 'a", 2, function* ([f, l]) {
+    for (const x of toList(l, 'List.find')) if (holds(yield [f, x])) return x;
+    return rt.raise('Not_found');
   });
-  def('List.find_map', "('a -> 'b option) -> 'a list -> 'b option", 2, ([f, l]) => {
+  defCalling('List.find_opt', "('a -> bool) -> 'a list -> 'a option", 2, function* ([f, l]) {
+    for (const x of toList(l, 'List.find_opt')) if (holds(yield [f, x])) return some(x);
+    return NONE;
+  });
+  defCalling('List.find_map', "('a -> 'b option) -> 'a list -> 'b option", 2, function* ([f, l]) {
     for (const x of toList(l, 'List.find_map')) {
-      const result = rt.apply(f, x);
+      const result = yield [f, x];
       if (optionOf(result, 'List.find_map') !== undefined) return result;
     }
     return NONE;
   });
   def('List.is_empty', "'a list -> bool", 1, ([l]) => bool(isList(l, 'List.is_empty').tag === 'nil'));
-  def('List.exists', "('a -> bool) -> 'a list -> bool", 2, ([f, l]) => bool(toList(l, 'List.exists').some((x) => test(f, x))));
-  def('List.for_all', "('a -> bool) -> 'a list -> bool", 2, ([f, l]) => bool(toList(l, 'List.for_all').every((x) => test(f, x))));
+  defCalling('List.exists', "('a -> bool) -> 'a list -> bool", 2, function* ([f, l]) {
+    for (const x of toList(l, 'List.exists')) if (holds(yield [f, x])) return TRUE;
+    return FALSE;
+  });
+  defCalling('List.for_all', "('a -> bool) -> 'a list -> bool", 2, function* ([f, l]) {
+    for (const x of toList(l, 'List.for_all')) if (!holds(yield [f, x])) return FALSE;
+    return TRUE;
+  });
   def('List.mem', "'a -> 'a list -> bool", 2, ([x, l]) => bool(toList(l, 'List.mem').some((y) => rt.compare(x, y, true) === 0)));
   const lookup = (key: Value, l: Value, who: string): Value | undefined =>
     toList(l, who).map((p) => toPair(p, who)).find(([k]) => rt.compare(key, k, true) === 0)?.[1];
@@ -459,15 +514,33 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
     if (index >= 0) items.splice(index, 1);
     return listFromArray(items);
   });
-  const sorted = (cmp: Value, items: Value[], who: string): Value[] =>
-    items.sort((a, b) => toInt(rt.apply(cmp, a, b), who)); // Array.prototype.sort is stable
-  def('List.sort', "('a -> 'a -> int) -> 'a list -> 'a list", 2, ([cmp, l]) =>
-    listFromArray(sorted(cmp, toList(l, 'List.sort'), 'List.sort')));
+  /** A stable merge sort, whose comparisons are calls to the OCaml function `cmp`. */
+  function* sorted(cmp: Value, items: Value[], who: string): Generator<[Value, ...Value[]], Value[], Value> {
+    if (items.length < 2) return items;
+    const middle = items.length >> 1;
+    const left = yield* sorted(cmp, items.slice(0, middle), who);
+    const right = yield* sorted(cmp, items.slice(middle), who);
+    const result: Value[] = [];
+    let i = 0;
+    let j = 0;
+    while (i < left.length && j < right.length) {
+      result.push(toInt(yield [cmp, left[i], right[j]], who) <= 0 ? left[i++] : right[j++]);
+    }
+    while (i < left.length) result.push(left[i++]);
+    while (j < right.length) result.push(right[j++]);
+    return result;
+  }
+  defCalling('List.sort', "('a -> 'a -> int) -> 'a list -> 'a list", 2, function* ([cmp, l]) {
+    return listFromArray(yield* sorted(cmp, toList(l, 'List.sort'), 'List.sort'));
+  });
   alias('List.stable_sort', 'List.sort');
   alias('List.fast_sort', 'List.sort');
-  def('List.sort_uniq', "('a -> 'a -> int) -> 'a list -> 'a list", 2, ([cmp, l]) => {
-    const items = sorted(cmp, toList(l, 'List.sort_uniq'), 'List.sort_uniq');
-    return listFromArray(items.filter((x, i) => i === 0 || toInt(rt.apply(cmp, items[i - 1], x), 'List.sort_uniq') !== 0));
+  defCalling('List.sort_uniq', "('a -> 'a -> int) -> 'a list -> 'a list", 2, function* ([cmp, l]) {
+    const items: Value[] = [];
+    for (const x of yield* sorted(cmp, toList(l, 'List.sort_uniq'), 'List.sort_uniq')) {
+      if (items.length === 0 || toInt(yield [cmp, items[items.length - 1], x], 'List.sort_uniq') !== 0) items.push(x);
+    }
+    return listFromArray(items);
   });
 
   // ── String and Char ─────────────────────────────────────────────────────
@@ -488,11 +561,11 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
     const length = toInt(n, 'String.make');
     return length < 0 ? invalidArg('String.make') : str(toChar(c, 'String.make').repeat(length));
   });
-  def('String.init', 'int -> (int -> char) -> string', 2, ([n, f]) => {
+  defCalling('String.init', 'int -> (int -> char) -> string', 2, function* ([n, f]) {
     const length = toInt(n, 'String.init');
     if (length < 0) return invalidArg('String.init');
     let text = '';
-    for (let i = 0; i < length; i++) text += toChar(rt.apply(f, int(i)), 'String.init');
+    for (let i = 0; i < length; i++) text += toChar(yield [f, int(i)], 'String.init');
     return str(text);
   });
   def('String.concat', 'string -> string list -> string', 2, ([sep, l]) =>
@@ -522,20 +595,28 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
   });
   def('String.split_on_char', 'char -> string -> string list', 2, ([c, s]) =>
     listFromArray(toStr(s, 'String.split_on_char').split(toChar(c, 'String.split_on_char')).map(str)));
-  def('String.iter', '(char -> unit) -> string -> unit', 2, ([f, s]) => {
-    for (const c of toStr(s, 'String.iter')) rt.apply(f, chr(c));
+  defCalling('String.iter', '(char -> unit) -> string -> unit', 2, function* ([f, s]) {
+    for (const c of toStr(s, 'String.iter')) yield [f, chr(c)];
     return UNIT;
   });
-  def('String.iteri', '(int -> char -> unit) -> string -> unit', 2, ([f, s]) => {
-    Array.from(toStr(s, 'String.iteri')).forEach((c, i) => rt.apply(f, int(i), chr(c)));
+  defCalling('String.iteri', '(int -> char -> unit) -> string -> unit', 2, function* ([f, s]) {
+    let i = 0;
+    for (const c of toStr(s, 'String.iteri')) yield [f, int(i++), chr(c)];
     return UNIT;
   });
-  def('String.map', '(char -> char) -> string -> string', 2, ([f, s]) =>
-    str(Array.from(toStr(s, 'String.map'), (c) => toChar(rt.apply(f, chr(c)), 'String.map')).join('')));
-  def('String.for_all', '(char -> bool) -> string -> bool', 2, ([f, s]) =>
-    bool(Array.from(toStr(s, 'String.for_all')).every((c) => test(f, chr(c)))));
-  def('String.exists', '(char -> bool) -> string -> bool', 2, ([f, s]) =>
-    bool(Array.from(toStr(s, 'String.exists')).some((c) => test(f, chr(c)))));
+  defCalling('String.map', '(char -> char) -> string -> string', 2, function* ([f, s]) {
+    let text = '';
+    for (const c of toStr(s, 'String.map')) text += toChar(yield [f, chr(c)], 'String.map');
+    return str(text);
+  });
+  defCalling('String.for_all', '(char -> bool) -> string -> bool', 2, function* ([f, s]) {
+    for (const c of toStr(s, 'String.for_all')) if (!holds(yield [f, chr(c)])) return FALSE;
+    return TRUE;
+  });
+  defCalling('String.exists', '(char -> bool) -> string -> bool', 2, function* ([f, s]) {
+    for (const c of toStr(s, 'String.exists')) if (holds(yield [f, chr(c)])) return TRUE;
+    return FALSE;
+  });
   def('String.to_list', 'string -> char list', 1, ([s]) => listFromArray(Array.from(toStr(s, 'String.to_list'), chr)));
 
   def('Char.code', 'char -> int', 1, ([c]) => int(toChar(c, 'Char.code').charCodeAt(0)));
@@ -567,11 +648,11 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
     return length < 0 ? invalidArg('Array.make') : rt.allocArray(new Array<Value>(length).fill(v));
   });
   alias('Array.create', 'Array.make');
-  def('Array.init', "int -> (int -> 'a) -> 'a array", 2, ([n, f]) => {
+  defCalling('Array.init', "int -> (int -> 'a) -> 'a array", 2, function* ([n, f]) {
     const length = toInt(n, 'Array.init');
     if (length < 0) return invalidArg('Array.init');
     const items: Value[] = [];
-    for (let i = 0; i < length; i++) items.push(rt.apply(f, int(i)));
+    for (let i = 0; i < length; i++) items.push(yield [f, int(i)]);
     return rt.allocArray(items);
   });
   def('Array.make_matrix', "int -> int -> 'a -> 'a array array", 3, ([rows, cols, v]) => {
@@ -615,30 +696,50 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
     for (let i = 0; i < n; i++) to[d + i] = chunk[i];
     return UNIT;
   });
-  def('Array.iter', "('a -> unit) -> 'a array -> unit", 2, ([f, a]) => {
-    for (const x of [...toArray(a, 'Array.iter').elements]) rt.apply(f, x);
+  defCalling('Array.iter', "('a -> unit) -> 'a array -> unit", 2, function* ([f, a]) {
+    for (const x of [...toArray(a, 'Array.iter').elements]) yield [f, x];
     return UNIT;
   });
-  def('Array.iteri', "(int -> 'a -> unit) -> 'a array -> unit", 2, ([f, a]) => {
-    [...toArray(a, 'Array.iteri').elements].forEach((x, i) => rt.apply(f, int(i), x));
+  defCalling('Array.iteri', "(int -> 'a -> unit) -> 'a array -> unit", 2, function* ([f, a]) {
+    let i = 0;
+    for (const x of [...toArray(a, 'Array.iteri').elements]) yield [f, int(i++), x];
     return UNIT;
   });
-  def('Array.map', "('a -> 'b) -> 'a array -> 'b array", 2, ([f, a]) =>
-    rt.allocArray(toArray(a, 'Array.map').elements.map((x) => rt.apply(f, x))));
-  def('Array.mapi', "(int -> 'a -> 'b) -> 'a array -> 'b array", 2, ([f, a]) =>
-    rt.allocArray(toArray(a, 'Array.mapi').elements.map((x, i) => rt.apply(f, int(i), x))));
-  def('Array.fold_left', "('acc -> 'a -> 'acc) -> 'acc -> 'a array -> 'acc", 3, ([f, init, a]) =>
-    toArray(a, 'Array.fold_left').elements.reduce((acc, x) => rt.apply(f, acc, x), init));
-  def('Array.fold_right', "('a -> 'acc -> 'acc) -> 'a array -> 'acc -> 'acc", 3, ([f, a, init]) =>
-    toArray(a, 'Array.fold_right').elements.reduceRight((acc, x) => rt.apply(f, x, acc), init));
-  def('Array.exists', "('a -> bool) -> 'a array -> bool", 2, ([f, a]) =>
-    bool(toArray(a, 'Array.exists').elements.some((x) => test(f, x))));
-  def('Array.for_all', "('a -> bool) -> 'a array -> bool", 2, ([f, a]) =>
-    bool(toArray(a, 'Array.for_all').elements.every((x) => test(f, x))));
+  defCalling('Array.map', "('a -> 'b) -> 'a array -> 'b array", 2, function* ([f, a]) {
+    const items: Value[] = [];
+    for (const x of toArray(a, 'Array.map').elements) items.push(yield [f, x]);
+    return rt.allocArray(items);
+  });
+  defCalling('Array.mapi', "(int -> 'a -> 'b) -> 'a array -> 'b array", 2, function* ([f, a]) {
+    const items: Value[] = [];
+    for (const x of toArray(a, 'Array.mapi').elements) items.push(yield [f, int(items.length), x]);
+    return rt.allocArray(items);
+  });
+  defCalling('Array.fold_left', "('acc -> 'a -> 'acc) -> 'acc -> 'a array -> 'acc", 3, function* ([f, init, a]) {
+    let acc = init;
+    for (const x of toArray(a, 'Array.fold_left').elements) acc = yield [f, acc, x];
+    return acc;
+  });
+  defCalling('Array.fold_right', "('a -> 'acc -> 'acc) -> 'a array -> 'acc -> 'acc", 3, function* ([f, a, init]) {
+    const { elements } = toArray(a, 'Array.fold_right');
+    let acc = init;
+    for (let i = elements.length - 1; i >= 0; i--) acc = yield [f, elements[i], acc];
+    return acc;
+  });
+  defCalling('Array.exists', "('a -> bool) -> 'a array -> bool", 2, function* ([f, a]) {
+    for (const x of toArray(a, 'Array.exists').elements) if (holds(yield [f, x])) return TRUE;
+    return FALSE;
+  });
+  defCalling('Array.for_all', "('a -> bool) -> 'a array -> bool", 2, function* ([f, a]) {
+    for (const x of toArray(a, 'Array.for_all').elements) if (!holds(yield [f, x])) return FALSE;
+    return TRUE;
+  });
   def('Array.mem', "'a -> 'a array -> bool", 2, ([x, a]) =>
     bool(toArray(a, 'Array.mem').elements.some((y) => rt.compare(x, y, true) === 0)));
-  def('Array.sort', "('a -> 'a -> int) -> 'a array -> unit", 2, ([cmp, a]) => {
-    sorted(cmp, toArray(a, 'Array.sort').elements, 'Array.sort');
+  defCalling('Array.sort', "('a -> 'a -> int) -> 'a array -> unit", 2, function* ([cmp, a]) {
+    const { elements } = toArray(a, 'Array.sort');
+    const result = yield* sorted(cmp, [...elements], 'Array.sort');
+    for (let i = 0; i < result.length; i++) elements[i] = result[i];
     return UNIT;
   });
   alias('Array.stable_sort', 'Array.sort');
@@ -678,9 +779,9 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
     def(`${module}.is_empty`, `${t} -> bool`, 1, ([q]) => bool(items(q, 'is_empty').length === 0));
     def(`${module}.length`, `${t} -> int`, 1, ([q]) => int(items(q, 'length').length));
     def(`${module}.clear`, `${t} -> unit`, 1, ([q]) => ((items(q, 'clear').length = 0), UNIT));
-    def(`${module}.iter`, `('a -> unit) -> ${t} -> unit`, 2, ([f, q]) => {
+    defCalling(`${module}.iter`, `('a -> unit) -> ${t} -> unit`, 2, function* ([f, q]) {
       const elements = [...items(q, 'iter')];
-      for (const x of takeLast ? elements.reverse() : elements) rt.apply(f, x);
+      for (const x of takeLast ? elements.reverse() : elements) yield [f, x];
       return UNIT;
     });
   }
@@ -738,14 +839,17 @@ export function installStdlib(env: Environment, rt: Runtime): Map<string, string
     }
     return result;
   };
-  def('Hashtbl.iter', "('a -> 'b -> unit) -> ('a, 'b) Hashtbl.t -> unit", 2, ([f, h]) => {
-    for (const [k, v] of bindings(h, 'Hashtbl.iter')) rt.apply(f, k, v);
+  defCalling('Hashtbl.iter', "('a -> 'b -> unit) -> ('a, 'b) Hashtbl.t -> unit", 2, function* ([f, h]) {
+    for (const [k, v] of bindings(h, 'Hashtbl.iter')) yield [f, k, v];
     return UNIT;
   });
-  def('Hashtbl.fold', "('a -> 'b -> 'acc -> 'acc) -> ('a, 'b) Hashtbl.t -> 'acc -> 'acc", 3, ([f, h, init]) =>
-    bindings(h, 'Hashtbl.fold').reduce((acc, [k, v]) => rt.apply(f, k, v, acc), init));
+  defCalling('Hashtbl.fold', "('a -> 'b -> 'acc -> 'acc) -> ('a, 'b) Hashtbl.t -> 'acc -> 'acc", 3, function* ([f, h, init]) {
+    let acc = init;
+    for (const [k, v] of bindings(h, 'Hashtbl.fold')) acc = yield [f, k, v, acc];
+    return acc;
+  });
 
-  return types;
+  return { values: env, types };
 }
 
 let cachedSignatures: Map<string, string> | null = null;
@@ -754,10 +858,10 @@ let cachedSignatures: Map<string, string> | null = null;
 export function stdlibSignatures(): Map<string, string> {
   if (!cachedSignatures) {
     const unused = (): never => { throw new Error('The standard library is not running'); };
-    cachedSignatures = installStdlib(new Environment(), {
-      print: unused, raise: unused, fail: unused, allocRef: unused, allocArray: unused,
-      allocHashtbl: unused, display: unused, apply: unused, compare: unused, primitive: unused,
-    });
+    cachedSignatures = createStdlib({
+      print: unused, raise: unused, fail: unused, allocRef: unused, allocArray: unused, allocHashtbl: unused,
+      display: unused, compare: unused, primitive: unused, random: unused, seedRandom: unused, clock: unused,
+    }).types;
   }
   return cachedSignatures;
 }

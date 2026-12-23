@@ -1,31 +1,30 @@
-import { useStore } from '../store';
-import {
-  BrainCircuit, Layers, Database, Code2, ChevronDown, ChevronRight, Tag
-} from 'lucide-react';
 import { useState } from 'react';
+import { BrainCircuit, ChevronDown, ChevronRight, Layers, Maximize2, Tag, Waypoints, X } from 'lucide-react';
+import { useStore } from '../store';
+import type { MemoryState } from '../types';
+import { MemoryGraph } from './MemoryGraph';
+
+const EMPTY_CHANGES: string[] = [];
 
 export function MemoryViewer() {
-  const { memoryState } = useStore();
-  const [expandedSections, setExpandedSections] = useState<Set<string>>(
-    new Set(['stack', 'heap', 'types'])
-  );
+  const memoryState = useStore((s) => s.memoryState);
+  const changes = useStore((s) => s.debugState?.changes) ?? EMPTY_CHANGES;
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [expanded, setExpanded] = useState(false);
 
-  const toggleSection = (section: string) => {
-    const next = new Set(expandedSections);
-    if (next.has(section)) next.delete(section);
-    else next.add(section);
-    setExpandedSections(next);
-  };
+  const section = (name: string) => ({
+    expanded: !collapsed.has(name),
+    onClick: () => {
+      const next = new Set(collapsed);
+      if (!next.delete(name)) next.add(name);
+      setCollapsed(next);
+    },
+  });
 
   if (!memoryState) {
     return (
       <div className="flex flex-col h-full bg-ide-panel">
-        <div className="panel-header">
-          <div className="flex items-center gap-2">
-            <BrainCircuit size={12} />
-            <span>Memory</span>
-          </div>
-        </div>
+        <Title />
         <div className="flex-1 flex items-center justify-center p-4">
           <div className="text-center text-t-ghost">
             <BrainCircuit size={32} className="mx-auto mb-2 opacity-50" />
@@ -36,62 +35,46 @@ export function MemoryViewer() {
     );
   }
 
-  const { stack, heap, environment, typeDefinitions } = memoryState;
+  const { environment, typeDefinitions, blocks, frames } = memoryState;
+  const hasGraph = blocks.length > 0 || frames.length > 1;
 
   return (
     <div className="flex flex-col h-full bg-ide-panel">
-      <div className="panel-header">
-        <div className="flex items-center gap-2">
-          <BrainCircuit size={12} />
-          <span>Memory</span>
-        </div>
-      </div>
+      <Title>
+        {hasGraph && (
+          <button onClick={() => setExpanded(true)} className="btn-icon p-1" title="Enlarge the memory graph" aria-label="Enlarge the memory graph">
+            <Maximize2 size={12} />
+          </button>
+        )}
+      </Title>
 
       <div className="flex-1 overflow-auto p-2 text-xs font-mono">
-        {/* Stack / Environment */}
-        <SectionHeader
-          icon={<Layers size={12} />}
-          title="Environment"
-          count={environment.length}
-          expanded={expandedSections.has('stack')}
-          onClick={() => toggleSection('stack')}
-        />
-        {expandedSections.has('stack') && (
+        {hasGraph && (
+          <>
+            <SectionHeader icon={<Waypoints size={12} />} title="Stack and heap" count={blocks.length} {...section('graph')} />
+            {!collapsed.has('graph') && (
+              <div className="mb-3">
+                <MemoryGraph memory={memoryState} changes={changes} />
+                <GraphNotes memory={memoryState} />
+              </div>
+            )}
+          </>
+        )}
+
+        <SectionHeader icon={<Layers size={12} />} title="Environment" count={environment.length} {...section('environment')} />
+        {!collapsed.has('environment') && (
           <div className="mb-3 ml-1">
             {environment.length === 0 ? (
               <div className="text-t-ghost italic pl-4 py-1">No bindings</div>
             ) : (
               <div className="space-y-0.5">
-                {environment.map((v, i) => (
-                  <div key={i} className="flex items-start gap-1 pl-4 py-0.5 hover:bg-ide-hover rounded group">
+                {environment.map((v) => (
+                  <div key={v.name} className="flex items-start gap-1 pl-4 py-0.5 hover:bg-ide-hover rounded group">
                     <span className="text-violet-400 shrink-0">{v.name}</span>
                     <span className="text-t-ghost">:</span>
                     <span className="text-brand-400 shrink-0">{v.type}</span>
                     <span className="text-t-ghost">=</span>
-                    <span className="text-emerald-400 whitespace-pre-wrap break-words">{v.value}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Call Stack Frames */}
-            {stack.filter(f => f.name !== 'Global').length > 0 && (
-              <div className="mt-2 border-t border-ide-border pt-2">
-                <div className="text-t-faint text-[10px] uppercase tracking-wider pl-4 mb-1">Call Stack</div>
-                {stack.filter(f => f.name !== 'Global').map((frame, i) => (
-                  <div key={i} className="mb-1.5">
-                    <div className="flex items-center gap-1 pl-4 text-amber-400">
-                      <Code2 size={10} />
-                      <span>{frame.name}</span>
-                      {frame.line && <span className="text-t-ghost text-[10px]">:L{frame.line}</span>}
-                    </div>
-                    {frame.variables.map((v, j) => (
-                      <div key={j} className="flex items-start gap-1 pl-8 py-0.5 text-[11px]">
-                        <span className="text-violet-300 shrink-0">{v.name}</span>
-                        <span className="text-t-ghost">=</span>
-                        <span className="text-t-muted whitespace-pre-wrap break-words">{v.value}</span>
-                      </div>
-                    ))}
+                    <span className="text-emerald-400 whitespace-pre-wrap break-words min-w-0">{v.value}</span>
                   </div>
                 ))}
               </div>
@@ -99,57 +82,13 @@ export function MemoryViewer() {
           </div>
         )}
 
-        {/* Heap Objects */}
-        {heap.length > 0 && (
-          <>
-            <SectionHeader
-              icon={<Database size={12} />}
-              title="Heap"
-              count={heap.length}
-              expanded={expandedSections.has('heap')}
-              onClick={() => toggleSection('heap')}
-            />
-            {expandedSections.has('heap') && (
-              <div className="mb-3 ml-1">
-                <div className="overflow-x-auto">
-                  <table className="w-full">
-                    <thead>
-                      <tr className="text-t-ghost text-[10px] uppercase">
-                        <th className="text-left pl-4 py-1 font-medium">Addr</th>
-                        <th className="text-left py-1 font-medium">Type</th>
-                        <th className="text-left py-1 font-medium">Value</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {heap.map((obj, i) => (
-                        <tr key={i} className="hover:bg-ide-hover">
-                          <td className="pl-4 py-0.5 text-amber-500/70 align-top">0x{obj.id.toString(16).padStart(3, '0')}</td>
-                          <td className="py-0.5 text-brand-400 align-top whitespace-pre-wrap break-words">{obj.type}</td>
-                          <td className="py-0.5 text-emerald-400 align-top whitespace-pre-wrap break-words">{obj.value}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-          </>
-        )}
-
-        {/* Type Definitions */}
         {typeDefinitions.length > 0 && (
           <>
-            <SectionHeader
-              icon={<Tag size={12} />}
-              title="Types"
-              count={typeDefinitions.length}
-              expanded={expandedSections.has('types')}
-              onClick={() => toggleSection('types')}
-            />
-            {expandedSections.has('types') && (
+            <SectionHeader icon={<Tag size={12} />} title="Types" count={typeDefinitions.length} {...section('types')} />
+            {!collapsed.has('types') && (
               <div className="mb-3 ml-1">
-                {typeDefinitions.map((td, i) => (
-                  <div key={i} className="pl-4 py-0.5 hover:bg-ide-hover rounded">
+                {typeDefinitions.map((td) => (
+                  <div key={td.name} className="pl-4 py-0.5 hover:bg-ide-hover rounded">
                     <span className="text-brand-400">type </span>
                     <span className="text-violet-400">{td.name}</span>
                     {td.definition && (
@@ -165,8 +104,43 @@ export function MemoryViewer() {
           </>
         )}
       </div>
+
+      {expanded && hasGraph && (
+        <div className="modal-overlay p-6" onClick={() => setExpanded(false)}>
+          <div className="modal-content w-full max-w-[1200px] !max-h-full" onClick={(e) => e.stopPropagation()}>
+            <Title>
+              <button onClick={() => setExpanded(false)} className="btn-icon p-1" title="Close" aria-label="Close"><X size={14} /></button>
+            </Title>
+            <div className="p-4 font-mono text-xs">
+              <MemoryGraph memory={memoryState} changes={changes} maxScale={1.6} />
+              <GraphNotes memory={memoryState} />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
+}
+
+function Title({ children }: { children?: React.ReactNode }) {
+  return (
+    <div className="panel-header">
+      <div className="flex items-center gap-2">
+        <BrainCircuit size={12} />
+        <span>Memory</span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/** Says what a large graph leaves out. */
+function GraphNotes({ memory }: { memory: MemoryState }) {
+  const notes = [
+    memory.omittedFrames > 0 && `${memory.omittedFrames.toLocaleString('en-US')} older calls not shown`,
+    memory.truncated && 'More blocks are reachable than shown',
+  ].filter(Boolean);
+  return notes.length > 0 ? <p className="px-2 pt-1 text-[10px] text-t-faint">{notes.join(' · ')}</p> : null;
 }
 
 function SectionHeader({
@@ -186,4 +160,3 @@ function SectionHeader({
     </button>
   );
 }
-

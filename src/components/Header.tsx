@@ -1,15 +1,18 @@
 import { useNavigate } from 'react-router-dom';
 import { useStore } from '../store';
 import {
-  ArrowLeft, Save, Share2, Play, Loader2, Settings, LogOut, User, FolderOpen,
+  ArrowLeft, Save, Share2, Footprints, Settings, LogOut, User, FolderOpen,
   PanelLeftClose, PanelLeftOpen, PanelBottomClose, PanelBottomOpen, BrainCircuit,
   Keyboard, AlignLeft, GraduationCap, Sun, Moon, Github,
 } from 'lucide-react';
 import { useState, useRef, useEffect } from 'react';
+import { RunButton } from './RunButton';
 
 interface HeaderProps {
   mode?: 'dashboard' | 'ide' | 'shared' | 'custom';
   onRun?: () => void;
+  onStop?: () => void;
+  onDebug?: () => void;
   onFormat?: () => void;
   projectName?: string;
   renderLeft?: React.ReactNode;
@@ -17,7 +20,7 @@ interface HeaderProps {
   renderRight?: React.ReactNode;
 }
 
-export function Header({ mode = 'dashboard', onRun, onFormat, projectName, renderLeft, renderCenter, renderRight }: HeaderProps) {
+export function Header({ mode = 'dashboard', onRun, onStop, onDebug, onFormat, projectName, renderLeft, renderCenter, renderRight }: HeaderProps) {
   const isStaticDemo = import.meta.env.VITE_STATIC_DEMO === 'true';
   const navigate = useNavigate();
   const {
@@ -90,9 +93,15 @@ export function Header({ mode = 'dashboard', onRun, onFormat, projectName, rende
         <div className="flex items-center gap-1">{renderCenter}</div>
       ) : mode === 'ide' ? (
         <div className="flex items-center gap-1">
-          <button onClick={onRun} disabled={isRunning} className="btn-primary btn-sm gap-1.5" title="Run (Ctrl+Enter)">
-            {isRunning ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
-            <span className="hidden sm:inline">Run</span>
+          <RunButton onRun={onRun} onStop={onStop} />
+          <button
+            onClick={onDebug}
+            disabled={isRunning}
+            className="btn-secondary btn-sm gap-1.5"
+            title="Run step by step, forwards and backwards (F10)"
+          >
+            <Footprints size={14} />
+            <span className="hidden sm:inline">Step</span>
           </button>
           <button onClick={() => saveProject()} className="btn-secondary btn-sm gap-1.5" title="Save (Ctrl+S)">
             <Save size={14} />
@@ -169,28 +178,28 @@ export function Header({ mode = 'dashboard', onRun, onFormat, projectName, rende
                     </div>
                   </div>
                   <div className="flex items-center justify-between">
-                    <label className="text-sm text-t-secondary" title="Maximum recursion depth for the interpreter (100 - 100 000)">Recursion Limit</label>
+                    <label className="text-sm text-t-secondary" title="Maximum recursion depth for the interpreter (100 - 1 000 000)">Recursion Limit</label>
                     <input
                       type="number"
                       min={100}
-                      max={100000}
-                      step={500}
+                      max={1000000}
+                      step={1000}
                       value={maxRecursionDepth}
                       onChange={(e) => {
                         const v = parseInt(e.target.value, 10);
                         if (!isNaN(v)) setMaxRecursionDepth(v);
                       }}
-                      className="w-20 px-2 py-1 text-sm text-t-secondary rounded-lg text-center bg-surface-2 border-none focus:outline-none focus:ring-1 focus:ring-brand-500"
+                      className="w-24 px-2 py-1 text-sm text-t-secondary rounded-lg text-center bg-surface-2 border-none focus:outline-none focus:ring-1 focus:ring-brand-500"
                     />
                   </div>
                   <div className="pt-2 border-t border-ide-border space-y-2">
                     <div className="flex items-center gap-2 text-xs text-t-faint">
                       <Keyboard size={12} />
-                      <span>Ctrl+Enter = Run | Ctrl+S = Save</span>
+                      <span>Ctrl+Enter = Run | F10 = Step</span>
                     </div>
                     <div className="flex items-center gap-2 text-xs text-t-faint">
                       <Keyboard size={12} />
-                      <span>Del = Delete file</span>
+                      <span>Ctrl+S = Save | Del = Delete file</span>
                     </div>
                     {capabilities.ocamlformat && (
                       <div className="flex items-center gap-2 text-xs text-t-faint">

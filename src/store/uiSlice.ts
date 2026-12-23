@@ -11,6 +11,7 @@ import {
   type PanelWidthMode,
 } from '../utils/panelSizing';
 import { api } from '../services/api';
+import { DEFAULT_RECURSION_DEPTH } from '../interpreter';
 
 function getStoredPanelWidths(user: User | null | undefined) {
   const panelWidths = user?.ui_prefs?.panelWidths;
@@ -73,7 +74,7 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (set, get)
   memoryPanelWidth: DEFAULT_MEMORY_PANEL_WIDTH,
   fileTreeWidthMode: 'auto',
   memoryPanelWidthMode: 'auto',
-  maxRecursionDepth: 5_000,
+  maxRecursionDepth: DEFAULT_RECURSION_DEPTH,
   skipDeleteConfirmation: false,
   notifications: [],
 
@@ -100,7 +101,7 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (set, get)
   setEditorFontSize: (size) => set({ editorFontSize: size }),
   setConsoleFontSize: (size) => set({ consoleFontSize: size }),
   setConsoleHeight: (height) => set({ consoleHeight: clampConsoleHeight(height) }),
-  setMaxRecursionDepth: (depth) => set({ maxRecursionDepth: Math.max(100, Math.min(100_000, depth)) }),
+  setMaxRecursionDepth: (depth) => set({ maxRecursionDepth: Math.max(100, Math.min(DEFAULT_RECURSION_DEPTH, depth)) }),
   setSkipDeleteConfirmation: (skip) => set({ skipDeleteConfirmation: skip }),
 
   hydrateUiPrefsFromUser: (user) => {

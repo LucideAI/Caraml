@@ -325,15 +325,74 @@
   @apply bg-brand-500/30;
 }
 
-/* ── Memory Visualization ──────────────────────────────────────────────── */
-.memory-tree-line {
-  @apply border-l-2 ml-3 pl-3;
-  border-color: var(--surface-2);
+/* ── Memory graph ──────────────────────────────────────────────────────── */
+.memory-graph {
+  --memory-edge: #64748b;
+  --memory-changed: #f59e0b;
+  font-family: 'JetBrains Mono', 'Fira Code', 'SF Mono', Consolas, monospace;
+  font-size: 11px;
 }
 
-.memory-value {
-  @apply font-mono text-xs px-1.5 py-0.5 rounded;
-  background-color: var(--surface-1);
+.memory-graph text { fill: var(--text-secondary); }
+.memory-graph .memory-dim { fill: var(--text-muted); font-weight: 400; }
+.memory-frame { fill: var(--surface-1); stroke: var(--ide-border); }
+.memory-frame-current { stroke: var(--memory-changed); }
+.memory-graph .memory-frame-name { fill: var(--text-muted); font-size: 10px; font-weight: 600; }
+.memory-graph .memory-variable { fill: var(--memory-variable); }
+.memory-graph .memory-value-text { fill: var(--text-primary); }
+.memory-graph .memory-field-name { fill: var(--text-muted); font-size: 9px; }
+.memory-graph .memory-label { fill: var(--memory-kind); font-size: 10px; font-weight: 600; }
+.memory-box { fill: var(--surface-1); stroke: var(--memory-kind); stroke-width: 1.2; }
+.memory-separator { stroke: var(--memory-kind); stroke-opacity: 0.45; }
+.memory-dot { fill: var(--memory-kind, var(--memory-variable)); }
+.memory-edge { fill: none; stroke: var(--memory-edge); stroke-width: 1.2; }
+.memory-edge-variable { stroke: var(--memory-variable); stroke-opacity: 0.55; }
+.memory-edge-changed { stroke: var(--memory-changed); stroke-width: 1.6; stroke-opacity: 1; }
+.memory-arrowhead { fill: var(--memory-edge); }
+.memory-arrowhead-changed { fill: var(--memory-changed); }
+.memory-changed { fill: var(--memory-changed); fill-opacity: 0.22; }
+.memory-block-new { animation: memoryBlockIn 0.25s ease-out; }
+.memory-block-new .memory-box { stroke: var(--memory-changed); stroke-width: 1.8; }
+
+.memory-graph { --memory-variable: #a78bfa; }
+.memory-cons { --memory-kind: #22d3ee; }
+.memory-constructor { --memory-kind: #a78bfa; }
+.memory-ref { --memory-kind: #f472b6; }
+.memory-tuple, .memory-record { --memory-kind: #34d399; }
+.memory-array, .memory-hashtbl { --memory-kind: #60a5fa; }
+.memory-closure { --memory-kind: #94a3b8; }
+
+.light .memory-graph { --memory-variable: #7c3aed; --memory-edge: #94a3b8; --memory-changed: #d97706; }
+.light .memory-cons { --memory-kind: #0891b2; }
+.light .memory-constructor { --memory-kind: #7c3aed; }
+.light .memory-ref { --memory-kind: #db2777; }
+.light .memory-tuple, .light .memory-record { --memory-kind: #059669; }
+.light .memory-array, .light .memory-hashtbl { --memory-kind: #2563eb; }
+.light .memory-closure { --memory-kind: #64748b; }
+
+@keyframes memoryBlockIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .memory-block-new { animation: none; }
+}
+
+/* ── Step-by-step execution, in the editor ─────────────────────────────── */
+.debug-line { background-color: rgba(245, 158, 11, 0.08); }
+.debug-step { background-color: rgba(245, 158, 11, 0.28); border-radius: 3px; }
+.debug-step-return { background-color: rgba(16, 185, 129, 0.28); border-radius: 3px; }
+
+.debug-arrow::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  border-left: 8px solid #f59e0b;
+  border-top: 5px solid transparent;
+  border-bottom: 5px solid transparent;
+  transform: translate(-50%, -50%);
 }
 
 /* ── Notification Animation ────────────────────────────────────────────── */

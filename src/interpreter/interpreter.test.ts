@@ -38,7 +38,7 @@ describe('browser OCaml interpreter', () => {
   it('tracks mutable references in the heap view', () => {
     const result = interpret('let counter = ref 1\nlet () = counter := !counter + 1');
     expect(result.errors).toEqual([]);
-    expect(result.memoryState.heap.some((item) => item.type.endsWith(' ref'))).toBe(true);
+    expect(result.memoryState.blocks).toMatchObject([{ kind: 'ref', fields: [{ slot: { text: '2' } }] }]);
     expect(result.memoryState.environment.find((item) => item.name === 'counter')?.value).toContain('2');
   });
 

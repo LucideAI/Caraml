@@ -53,6 +53,7 @@ export const createProjectSlice: StateCreator<AppState, [], [], ProjectSlice> = 
         openTabs: [{ filename: firstFile, isModified: false }],
         isProjectLoading: false,
         executionResult: null,
+        debugState: null,
         memoryState: null,
         isDirty: false,
       });
@@ -70,6 +71,7 @@ export const createProjectSlice: StateCreator<AppState, [], [], ProjectSlice> = 
       openTabs: [{ filename: firstFile, isModified: false }],
       isProjectLoading: false,
       executionResult: null,
+      debugState: null,
       memoryState: null,
       isDirty: false,
       lastSaved: null,

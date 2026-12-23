@@ -117,7 +117,7 @@ export function DashboardPage() {
                 {
                   icon: BookOpen,
                   title: 'Memory Visualization',
-                  description: 'Visualize stack frames, heap objects, and variable bindings in real time.',
+                  description: 'Step through a run, forwards and backwards, and watch lists and trees as boxes and arrows.',
                   color: 'text-emerald-400',
                 },
                 {

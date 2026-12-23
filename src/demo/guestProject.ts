@@ -3,7 +3,7 @@ import type { Project } from '../types';
 export const GUEST_PROJECT_ID = 'demo';
 const GUEST_STORAGE_KEY = 'caraml_guest_project_v1';
 
-const DEMO_SOURCE = `(* Welcome to Caraml! Press Ctrl+Enter to run this code. *)
+const DEMO_SOURCE = `(* Welcome to Caraml! Ctrl+Enter runs this code, F10 goes step by step. *)
 type 'a tree =
   | Empty
   | Node of 'a * 'a tree * 'a tree
@@ -42,7 +42,7 @@ function freshGuestProject(): Project {
       'main.ml': { content: DEMO_SOURCE, language: 'ocaml' },
       'README.md': {
         language: 'markdown',
-        content: `# Caraml guest playground\n\nRun \`main.ml\` with **Ctrl+Enter** and inspect the stack, heap, and environment panels.\n`,
+        content: `# Caraml guest playground\n\nRun \`main.ml\` with **Ctrl+Enter**, or press **F10** to go through it step by step. Move the slider to go back in time and watch the stack and the heap change.\n`,
       },
     },
     is_owner: true,

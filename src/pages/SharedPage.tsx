@@ -10,8 +10,9 @@ import { AuthModal } from '../components/AuthModal';
 import { useCodeRunner } from '../hooks/useCodeRunner';
 import { useResizablePanel } from '../hooks/useResizablePanel';
 import { IDELayout } from '../components/IDELayout';
+import { RunButton } from '../components/RunButton';
 import {
-  Loader2, GitFork, User as UserIcon,
+  Loader2, GitFork, Footprints, User as UserIcon,
   PanelBottomClose, PanelBottomOpen, PanelRightClose, PanelRightOpen,
 } from 'lucide-react';
 import {
@@ -55,13 +56,16 @@ export function SharedPage() {
     return currentProject.files[activeFile]?.content || null;
   }, [currentProject, activeFile]);
 
-  const { handleRun } = useCodeRunner(getCode);
+  const { handleRun, handleStop, handleDebug } = useCodeRunner(getCode);
 
   useEffect(() => { loadCapabilities(); }, [loadCapabilities]);
 
   useEffect(() => {
     if (!showMemoryPanel || memoryPanelWidthMode !== 'auto') return;
-    setMemoryPanelWidth(computeAutoMemoryPanelWidth(memoryState), 'auto');
+    const width = computeAutoMemoryPanelWidth(memoryState);
+    // While stepping, the panel only grows: the editor should not move at every step.
+    const { debugState, memoryPanelWidth: current } = useStore.getState();
+    setMemoryPanelWidth(debugState ? Math.max(current, width) : width, 'auto');
   }, [showMemoryPanel, memoryPanelWidthMode, memoryState, setMemoryPanelWidth]);
 
   useEffect(() => {
@@ -173,9 +177,10 @@ export function SharedPage() {
               <UserIcon size={12} />
               <span>by {authorName}</span>
             </div>
-            <button onClick={handleRun} disabled={isRunning} className="btn-primary btn-sm">
-              {isRunning ? <Loader2 size={14} className="animate-spin" /> : '▶'}
-              Run
+            <RunButton onRun={handleRun} onStop={handleStop} />
+            <button onClick={handleDebug} disabled={isRunning} className="btn-secondary btn-sm" title="Run step by step, forwards and backwards (F10)">
+              <Footprints size={14} />
+              Step
             </button>
             <button onClick={handleFork} disabled={isForking} className="btn-secondary btn-sm">
               {isForking ? <Loader2 size={14} className="animate-spin" /> : <GitFork size={14} />}
@@ -207,7 +212,7 @@ export function SharedPage() {
             ))}
           </div>
         }
-        editor={<Editor onRun={handleRun} />}
+        editor={<Editor onRun={handleRun} onDebug={handleDebug} />}
         console={<Console />}
         showConsole={showConsole}
         consoleHeight={consoleHeight}

@@ -11,6 +11,3 @@ accept/lazy_values
 
 # Integers are IEEE doubles instead of OCaml's 63-bit integers.
 accept/int63
-
-# Non-tail recursion deeper than the JavaScript stack (tail calls are fine).
-accept/deep_recursion

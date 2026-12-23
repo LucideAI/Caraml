@@ -5,6 +5,7 @@ import { monaco as monacoApi } from '../editor/monacoSetup';
 import { useStore } from '../store';
 import { api } from '../services/api';
 import { registerOcamlLanguage } from '../editor/registerOcaml';
+import { DebugBar } from './DebugBar';
 import { analyze } from '../interpreter';
 import type { Analysis } from '../interpreter';
 import type { Diagnostic } from '../types';
@@ -16,7 +17,7 @@ export { registerOcamlLanguage } from '../editor/registerOcaml';
 const MARKER_OWNER = 'ocaml';
 
 function toMarker(diagnostic: Diagnostic, severity: number): editor.IMarkerData {
-  const line = diagnostic.line || 1;
+  const { line } = diagnostic;
   return {
     severity,
     startLineNumber: line,
@@ -28,9 +29,11 @@ function toMarker(diagnostic: Diagnostic, severity: number): editor.IMarkerData 
 }
 
 function toMarkers(errors: Diagnostic[], warnings: Diagnostic[] = []): editor.IMarkerData[] {
+  // A message about no place in particular, such as an interruption, is only in the console.
+  const located = (d: Diagnostic) => d.line > 0;
   return [
-    ...errors.map((e) => toMarker(e, monacoApi.MarkerSeverity.Error)),
-    ...warnings.map((w) => toMarker(w, monacoApi.MarkerSeverity.Warning)),
+    ...errors.filter(located).map((e) => toMarker(e, monacoApi.MarkerSeverity.Error)),
+    ...warnings.filter(located).map((w) => toMarker(w, monacoApi.MarkerSeverity.Warning)),
   ];
 }
 
@@ -46,21 +49,25 @@ const isOcamlFile = (filename: string) => /\.mli?$/.test(filename);
 
 interface EditorProps {
   onRun?: () => void;
+  onDebug?: () => void;
 }
 
-export function Editor({ onRun }: EditorProps) {
+export function Editor({ onRun, onDebug }: EditorProps) {
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
   const onRunRef = useRef(onRun);
+  const onDebugRef = useRef(onDebug);
+  const stepDecorationsRef = useRef<editor.IEditorDecorationsCollection | null>(null);
   const {
     currentProject, activeFile, updateFileContent, editorFontSize,
-    executionResult, theme,
+    executionResult, theme, debugState, debugFile,
   } = useStore();
 
   const content = currentProject?.files[activeFile]?.content || '';
 
   useEffect(() => {
     onRunRef.current = onRun;
-  }, [onRun]);
+    onDebugRef.current = onDebug;
+  }, [onRun, onDebug]);
 
   const handleEditorBeforeMount: BeforeMount = (monaco) => {
     registerOcamlLanguage(monaco);
@@ -82,6 +89,24 @@ export function Editor({ onRun }: EditorProps) {
       label: 'Save Project',
       keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
       run: () => useStore.getState().saveProject(),
+    });
+
+    editor.addAction({
+      id: 'step-forward',
+      label: 'Run Step by Step / Next Step',
+      keybindings: [monaco.KeyCode.F10],
+      run: () => {
+        const { debugState, stepDebug } = useStore.getState();
+        if (debugState) stepDebug(1);
+        else onDebugRef.current?.();
+      },
+    });
+
+    editor.addAction({
+      id: 'step-back',
+      label: 'Previous Step',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F10],
+      run: () => useStore.getState().stepDebug(-1),
     });
 
     // Hover shows the type under the cursor: from Merlin when a backend
@@ -166,8 +191,32 @@ export function Editor({ onRun }: EditorProps) {
     );
   }, [executionResult]);
 
+  // Highlight the step the program is stopped at
+  const step = debugFile === activeFile ? debugState?.step : null;
+  useEffect(() => {
+    const instance = editorRef.current;
+    if (!instance) return;
+    stepDecorationsRef.current?.clear();
+    if (!step) return;
+    const kind = step.kind === 'return' ? 'debug-step-return' : 'debug-step';
+    stepDecorationsRef.current = instance.createDecorationsCollection([
+      {
+        range: new monacoApi.Range(step.line, 1, step.line, 1),
+        options: { isWholeLine: true, className: 'debug-line', glyphMarginClassName: 'debug-arrow' },
+      },
+      {
+        range: new monacoApi.Range(step.line, step.column, step.endLine, step.endColumn),
+        options: { className: kind },
+      },
+    ]);
+    instance.revealLineInCenterIfOutsideViewport(step.line);
+  }, [step]);
+
   const handleChange = useCallback((value: string | undefined) => {
     if (value !== undefined && activeFile) {
+      if (value !== useStore.getState().currentProject?.files[activeFile]?.content) {
+        useStore.getState().stopDebug(); // the steps no longer match the text
+      }
       updateFileContent(activeFile, value);
     }
   }, [activeFile, updateFileContent]);
@@ -185,50 +234,55 @@ export function Editor({ onRun }: EditorProps) {
   }
 
   return (
-    <MonacoEditor
-      language="ocaml"
-      theme={theme === 'dark' ? 'caraml-dark' : 'caraml-light'}
-      value={content}
-      onChange={handleChange}
-      beforeMount={handleEditorBeforeMount}
-      onMount={handleEditorMount}
-      options={{
-        fontSize: editorFontSize,
-        fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
-        fontLigatures: true,
-        minimap: { enabled: true, scale: 1 },
-        scrollBeyondLastLine: false,
-        smoothScrolling: true,
-        cursorBlinking: 'smooth',
-        cursorSmoothCaretAnimation: 'on',
-        renderLineHighlight: 'all',
-        lineNumbers: 'on',
-        lineDecorationsWidth: 10,
-        lineNumbersMinChars: 3,
-        glyphMargin: true,
-        folding: true,
-        foldingStrategy: 'indentation',
-        automaticLayout: true,
-        tabSize: 4,
-        insertSpaces: true,
-        detectIndentation: false,
-        wordWrap: 'off',
-        padding: { top: 12, bottom: 12 },
-        suggestOnTriggerCharacters: true,
-        quickSuggestions: true,
-        acceptSuggestionOnCommitCharacter: true,
-        snippetSuggestions: 'top',
-        bracketPairColorization: { enabled: true },
-        guides: {
-          bracketPairs: true,
-          indentation: true,
-        },
-        scrollbar: {
-          verticalScrollbarSize: 8,
-          horizontalScrollbarSize: 8,
-        },
-        overviewRulerBorder: false,
-      }}
-    />
+    <div className="h-full flex flex-col">
+      {debugState && <DebugBar />}
+      <div className="flex-1 min-h-0">
+        <MonacoEditor
+          language="ocaml"
+          theme={theme === 'dark' ? 'caraml-dark' : 'caraml-light'}
+          value={content}
+          onChange={handleChange}
+          beforeMount={handleEditorBeforeMount}
+          onMount={handleEditorMount}
+          options={{
+            fontSize: editorFontSize,
+            fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
+            fontLigatures: true,
+            minimap: { enabled: true, scale: 1 },
+            scrollBeyondLastLine: false,
+            smoothScrolling: true,
+            cursorBlinking: 'smooth',
+            cursorSmoothCaretAnimation: 'on',
+            renderLineHighlight: 'all',
+            lineNumbers: 'on',
+            lineDecorationsWidth: 10,
+            lineNumbersMinChars: 3,
+            glyphMargin: true,
+            folding: true,
+            foldingStrategy: 'indentation',
+            automaticLayout: true,
+            tabSize: 4,
+            insertSpaces: true,
+            detectIndentation: false,
+            wordWrap: 'off',
+            padding: { top: 12, bottom: 12 },
+            suggestOnTriggerCharacters: true,
+            quickSuggestions: true,
+            acceptSuggestionOnCommitCharacter: true,
+            snippetSuggestions: 'top',
+            bracketPairColorization: { enabled: true },
+            guides: {
+              bracketPairs: true,
+              indentation: true,
+            },
+            scrollbar: {
+              verticalScrollbarSize: 8,
+              horizontalScrollbarSize: 8,
+            },
+            overviewRulerBorder: false,
+          }}
+        />
+      </div>
+    </div>
   );
 }

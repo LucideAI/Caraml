@@ -49,7 +49,7 @@ function failureOf(c: Case): string | null {
     const { errors } = analyze(c.source);
     return errors.length > 0 ? null : 'accepted an ill-typed program';
   }
-  const result = interpret(c.source, { maxRecursionDepth: 10_000 });
+  const result = interpret(c.source);
   if (c.expected === undefined) return 'missing .expected file';
   if (result.errors.length > 0) return result.errors[0].message;
   const received = c.group === 'accept'

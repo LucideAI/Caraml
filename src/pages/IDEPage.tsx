@@ -99,7 +99,10 @@ export function IDEPage() {
 
   useEffect(() => {
     if (!showMemoryPanel || memoryPanelWidthMode !== 'auto') return;
-    setMemoryPanelWidth(computeAutoMemoryPanelWidth(memoryState), 'auto');
+    const width = computeAutoMemoryPanelWidth(memoryState);
+    // While stepping, the panel only grows: the editor should not move at every step.
+    const { debugState, memoryPanelWidth: current } = useStore.getState();
+    setMemoryPanelWidth(debugState ? Math.max(current, width) : width, 'auto');
   }, [showMemoryPanel, memoryPanelWidthMode, memoryState, setMemoryPanelWidth]);
 
   useEffect(() => {
@@ -134,7 +137,7 @@ export function IDEPage() {
     return currentProject.files[activeFile]?.content || null;
   }, [currentProject, activeFile]);
 
-  const { handleRun } = useCodeRunner(getCode);
+  const { handleRun, handleStop, handleDebug } = useCodeRunner(getCode);
 
   // ── Format: Use ocamlformat if available
   const handleFormat = useCallback(async () => {
@@ -220,7 +223,7 @@ export function IDEPage() {
 
   return (
     <div className="h-screen flex flex-col bg-ide-bg overflow-hidden">
-      <Header mode="ide" onRun={handleRun} onFormat={handleFormat} />
+      <Header mode="ide" onRun={handleRun} onStop={handleStop} onDebug={handleDebug} onFormat={handleFormat} />
 
       <IDELayout
         layoutRef={layoutRef}
@@ -255,7 +258,7 @@ export function IDEPage() {
             ))}
           </div>
         }
-        editor={<Editor onRun={handleRun} />}
+        editor={<Editor onRun={handleRun} onDebug={handleDebug} />}
         console={<Console />}
         showConsole={showConsole}
         consoleHeight={consoleHeight}

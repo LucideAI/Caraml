@@ -1,4 +1,5 @@
 import type { MemoryState } from '../types';
+import { layoutMemory } from './memoryLayout';
 
 export type PanelWidthMode = 'auto' | 'manual';
 export type PanelKind = 'fileTree' | 'memory' | 'description';
@@ -7,6 +8,7 @@ export const DEFAULT_FILE_TREE_WIDTH = 208;
 export const DEFAULT_MEMORY_PANEL_WIDTH = 288;
 export const DEFAULT_DESCRIPTION_WIDTH = 320;
 export const EDITOR_MIN_WIDTH = 420;
+const MAX_AUTO_TEXT_WIDTH = 460;
 export const RESIZE_HANDLE_WIDTH = 6;
 
 export const DEFAULT_CONSOLE_HEIGHT = 256;
@@ -129,17 +131,6 @@ function collectMemoryLines(memoryState: MemoryState): string[] {
     lines.push(`${binding.name}: ${binding.type} = ${binding.value}`);
   }
 
-  for (const frame of memoryState.stack) {
-    lines.push(`${frame.name}${frame.line ? `:L${frame.line}` : ''}`);
-    for (const variable of frame.variables) {
-      lines.push(`${variable.name}: ${variable.type} = ${variable.value}`);
-    }
-  }
-
-  for (const obj of memoryState.heap) {
-    lines.push(`0x${obj.id.toString(16).padStart(3, '0')} ${obj.type} ${obj.value}`);
-  }
-
   for (const typeDef of memoryState.typeDefinitions) {
     lines.push(`type ${typeDef.name}${typeDef.definition ? ` = ${typeDef.definition}` : ''}`);
   }
@@ -150,9 +141,11 @@ function collectMemoryLines(memoryState: MemoryState): string[] {
 export function computeAutoMemoryPanelWidth(memoryState: MemoryState | null): number {
   if (!memoryState) return DEFAULT_MEMORY_PANEL_WIDTH;
   const lines = collectMemoryLines(memoryState);
-  if (!lines.length) return PANEL_LIMITS.memory.min;
+  if (!lines.length && memoryState.blocks.length === 0) return PANEL_LIMITS.memory.min;
   const contentWidth = maxLineWidth(lines);
   // Section headers + padding + scrollbar.
-  const target = Math.ceil(contentWidth + 110);
+  // Long values wrap; the graph is what deserves the space.
+  const textWidth = Math.min(MAX_AUTO_TEXT_WIDTH, Math.ceil(contentWidth + 110));
+  const target = Math.max(textWidth, layoutMemory(memoryState).width + 28);
   return clampPanelWidth('memory', target);
 }

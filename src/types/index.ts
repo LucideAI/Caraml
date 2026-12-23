@@ -52,28 +52,52 @@ export interface ProjectListItem {
 }
 
 // ── Interpreter Types ───────────────────────────────────────────────────────
-export interface StackFrame {
-  name: string;
-  variables: VariableInfo[];
-  line?: number;
-}
-
 export interface VariableInfo {
   name: string;
   value: string;
   type: string;
 }
 
-export interface HeapObject {
-  id: number;
+/** What a variable or a field of a block contains: an immediate value, or a pointer to a block. */
+export interface MemorySlot {
+  text: string;
+  target?: number;
+}
+
+export interface MemoryVariable {
+  name: string;
   type: string;
-  value: string;
-  refCount: number;
+  slot: MemorySlot;
+}
+
+/** The activation of a function; the first one holds the top-level definitions. */
+export interface MemoryFrame {
+  name: string;
+  /** Line being executed, or of the call in progress. */
+  line?: number;
+  variables: MemoryVariable[];
+}
+
+export type MemoryBlockKind = 'cons' | 'tuple' | 'record' | 'constructor' | 'ref' | 'array' | 'closure' | 'hashtbl';
+
+/** A value allocated on the heap, reachable from a variable. */
+export interface MemoryBlock {
+  id: number;
+  kind: MemoryBlockKind;
+  label: string;
+  fields: { name?: string; slot: MemorySlot }[];
+  /** Fields left out because the block is large. */
+  omitted?: number;
 }
 
 export interface MemoryState {
-  stack: StackFrame[];
-  heap: HeapObject[];
+  frames: MemoryFrame[];
+  /** Frames between the first and the others that are not listed, in a deep recursion. */
+  omittedFrames: number;
+  blocks: MemoryBlock[];
+  /** Whether some reachable blocks are not listed. */
+  truncated: boolean;
+  /** Top-level values, printed as the toplevel does. */
   environment: VariableInfo[];
   typeDefinitions: { name: string; definition: string }[];
 }
@@ -98,6 +122,38 @@ export interface ExecutionResult {
   /** Where the code actually ran: native OCaml on the server, or the in-browser interpreter. */
   source?: 'server' | 'browser';
 }
+
+/** The program stopped at one of its steps, in the step-by-step mode. */
+export interface DebugState {
+  /** Position in the execution, from 0 to `total`, where the program is over. */
+  index: number;
+  total: number;
+  /** The program goes on after the last step that can be shown. */
+  truncated: boolean;
+  /** What is about to run, or null once the program is over. */
+  step: {
+    kind: 'call' | 'return' | 'expression';
+    line: number;
+    column: number;
+    endLine: number;
+    endColumn: number;
+    /** The function called or returning, and what it received or returned. */
+    description?: string;
+  } | null;
+  depth: number;
+  output: string;
+  error?: Diagnostic;
+  memory: MemoryState;
+  /** Blocks created and slots modified by the previous step: `block:3`, `block:3:0`, `frame:1:x`. */
+  changes: string[];
+}
+
+export type DebugMove =
+  | { to: number }
+  /** Runs to the next step that is not inside a call made by the current one. */
+  | { over: true }
+  /** Runs until the current function returns. */
+  | { out: true };
 
 // ── UI Types ────────────────────────────────────────────────────────────────
 export type PanelLayout = 'default' | 'editor-only' | 'split-horizontal' | 'split-vertical';

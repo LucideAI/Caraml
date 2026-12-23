@@ -1,3 +1,5 @@
+import type { Code } from './bytecode';
+
 // ══════════════════════════════════════════════════════════════════════════════
 // OCaml Interpreter Type Definitions
 // ══════════════════════════════════════════════════════════════════════════════
@@ -146,18 +148,32 @@ export interface VString { tag: 'string'; value: string; }
 export interface VChar { tag: 'char'; value: string; }
 export interface VBool { tag: 'bool'; value: boolean; }
 export interface VUnit { tag: 'unit'; }
+/** Where a `let rec` stores its value, so closures can capture it before it is computed. */
+export interface Cell { tag: 'cell'; value?: Value; }
+/** The content of a variable: a value, or the cell of a recursive binding. */
+export type Slot = Value | Cell;
 /** Lists are immutable cons cells, as in OCaml: `x :: l` is O(1) and shares `l`. */
 export interface VNil { tag: 'nil'; }
 export interface VCons { tag: 'cons'; head: Value; tail: VList; }
 export type VList = VNil | VCons;
 export interface VTuple { tag: 'tuple'; elements: Value[]; }
-export interface VFun { tag: 'fun'; params: Pattern[]; body: Expr; env: Environment; name?: string; }
-export interface VRef { tag: 'ref'; value: Value; id: number; }
+/** A closure: compiled code, the variables it captured, and the arguments received so far. */
+export interface VFun { tag: 'fun'; code: Code; captured: Slot[]; args: Value[]; }
+export interface VRef { tag: 'ref'; value: Value; }
 export interface VConstructor { tag: 'constructor'; name: string; value?: Value; }
-export interface VBuiltin { tag: 'builtin'; name: string; fn: (args: Value[]) => Value; arity: number; applied: Value[]; }
+/**
+ * A function of the standard library. `name` is its type, which is how it is
+ * displayed. One that calls back into OCaml is a generator: it yields
+ * `[f, ...args]` and is resumed with the result, so the callback runs on the
+ * machine's own stack instead of nesting a JavaScript call.
+ */
+export type VBuiltin = {
+  tag: 'builtin'; label: string; name: string; arity: number; applied: Value[];
+} & ({ calls: false; fn: (args: Value[]) => Value } | { calls: true; fn: (args: Value[]) => Callback });
+export type Callback = Generator<[Value, ...Value[]], Value, Value>;
 export interface VRecord { tag: 'record'; fields: Map<string, Value>; }
-export interface VArray { tag: 'array'; elements: Value[]; id: number; }
-export interface VHashtbl { tag: 'hashtbl'; table: Map<string, { key: Value; values: Value[] }>; id: number; }
+export interface VArray { tag: 'array'; elements: Value[]; }
+export interface VHashtbl { tag: 'hashtbl'; table: Map<string, { key: Value; values: Value[] }>; }
 
 export const UNIT: VUnit = { tag: 'unit' };
 export const NIL: VNil = { tag: 'nil' };
@@ -174,46 +190,6 @@ export function listToArray(list: VList): Value[] {
   const items: Value[] = [];
   for (let cell = list; cell.tag === 'cons'; cell = cell.tail) items.push(cell.head);
   return items;
-}
-
-// ── Environment ─────────────────────────────────────────────────────────────
-export class Environment {
-  bindings: Map<string, Value>;
-  parent: Environment | null;
-  name: string;
-
-  constructor(parent: Environment | null = null, name: string = 'global') {
-    this.bindings = new Map();
-    this.parent = parent;
-    this.name = name;
-  }
-
-  get(name: string): Value | undefined {
-    for (let env: Environment | null = this; env; env = env.parent) {
-      const val = env.bindings.get(name);
-      if (val !== undefined) return val;
-    }
-    return undefined;
-  }
-
-  set(name: string, value: Value): void {
-    this.bindings.set(name, value);
-  }
-
-  extend(name: string = 'local'): Environment {
-    return new Environment(this, name);
-  }
-
-  /** Every visible binding, innermost scope winning. */
-  allBindings(): Map<string, Value> {
-    const chain: Environment[] = [];
-    for (let env: Environment | null = this; env; env = env.parent) chain.push(env);
-    const result = new Map<string, Value>();
-    for (let i = chain.length - 1; i >= 0; i--) {
-      for (const [k, v] of chain[i].bindings) result.set(k, v);
-    }
-    return result;
-  }
 }
 
 // ── Error Types ─────────────────────────────────────────────────────────────

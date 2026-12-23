@@ -3,7 +3,7 @@ import { useStore } from '../store';
 import { Terminal, Trash2, Copy, Check, Clock, AlertCircle, CheckCircle2, Server, Cpu, AlertTriangle } from 'lucide-react';
 
 export function Console() {
-  const { executionResult, consoleFontSize } = useStore();
+  const { executionResult, consoleFontSize, isRunning, liveOutput, debugState } = useStore();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [copied, setCopied] = useState(false);
 
@@ -11,7 +11,7 @@ export function Console() {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [executionResult]);
+  }, [executionResult, liveOutput, debugState?.output]);
 
   const handleCopy = () => {
     if (!executionResult) return;
@@ -88,7 +88,23 @@ export function Console() {
 
       {/* Console Output */}
       <div ref={scrollRef} className="flex-1 overflow-auto p-3 font-mono" style={{ fontSize: consoleFontSize }}>
-        {!executionResult ? (
+        {isRunning ? (
+          liveOutput
+            ? <pre className="text-t-secondary whitespace-pre-wrap">{liveOutput}</pre>
+            : <div className="text-t-ghost italic text-sm">Running...</div>
+        ) : debugState ? (
+          <div className="space-y-1">
+            {debugState.output
+              ? <pre className="text-t-secondary whitespace-pre-wrap">{debugState.output}</pre>
+              : !debugState.error && <div className="text-t-ghost italic text-sm">Nothing printed yet</div>}
+            {debugState.error && (
+              <div className="flex items-start gap-2 text-rose-400">
+                <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                <span>{debugState.error.line > 0 && `Line ${debugState.error.line}: `}{debugState.error.message}</span>
+              </div>
+            )}
+          </div>
+        ) : !executionResult ? (
           <div className="text-t-ghost italic text-sm">
             Press Ctrl+Enter or click Run to execute your code...
           </div>

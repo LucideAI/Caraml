@@ -7,12 +7,13 @@ import { Console } from '../components/Console';
 import { Header } from '../components/Header';
 import { MemoryViewer } from '../components/MemoryViewer';
 import { IDELayout } from '../components/IDELayout';
+import { RunButton } from '../components/RunButton';
 import { registerOcamlLanguage } from '../components/Editor';
 import { useCodeRunner } from '../hooks/useCodeRunner';
 import { useResizablePanel } from '../hooks/useResizablePanel';
 import { DEFAULT_DESCRIPTION_WIDTH } from '../utils/panelSizing';
 import {
-  ArrowLeft, Loader2, Play, CheckCircle2, AlertCircle,
+  ArrowLeft, Loader2, CheckCircle2, AlertCircle,
   GraduationCap, FileText, Code, Upload, Trophy,
   ChevronDown, ChevronUp, Clock, UploadCloud,
   PanelBottomClose, PanelBottomOpen, PanelRightClose, PanelRightOpen,
@@ -26,7 +27,6 @@ export function LearnOcamlExercisePage() {
   const navigate = useNavigate();
   const {
     learnOcaml, learnOcamlLoadExercise, learnOcamlSyncAnswer, learnOcamlGrade,
-    isRunning,
     loadCapabilities, addNotification,
     editorFontSize,
     showMemoryPanel, memoryPanelWidth, setMemoryPanelWidth,
@@ -133,7 +133,7 @@ export function LearnOcamlExercisePage() {
       : c;
   }, []);
 
-  const { handleRun } = useCodeRunner(getCode);
+  const { handleRun, handleStop } = useCodeRunner(getCode);
 
   // ── Sync to Learn OCaml ────────────────────────────────────────────────
 
@@ -267,10 +267,7 @@ export function LearnOcamlExercisePage() {
         }
         renderCenter={
           <>
-            <button onClick={handleRun} disabled={isRunning} className="btn-primary btn-sm gap-1.5" title="Run (Ctrl+Enter)">
-              {isRunning ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
-              <span className="hidden sm:inline">Run</span>
-            </button>
+            <RunButton onRun={handleRun} onStop={handleStop} />
             <button onClick={() => handleSync(true)} disabled={isSaving} className="btn-secondary btn-sm gap-1.5" title="Sync to Learn OCaml (Ctrl+S)">
               {isSaving ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
               <span className="hidden sm:inline">Sync</span>
