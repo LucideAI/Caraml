@@ -124,9 +124,13 @@ export function takeSnapshot(machine: Machine, ids = new BlockIds()): MemoryStat
   const first = Math.max(0, active.length - MAX_FRAMES);
   for (let i = first; i < active.length; i++) {
     const frame = active[i];
-    const variables = localVariables(machine, frame, i, slot);
-    if (i === 0 && variables.length === 0) continue; // a top-level item on its own
     const isLast = i === active.length - 1;
+    const variables = localVariables(machine, frame, i, slot);
+    if (isLast && machine.currentStep?.kind === 'return') {
+      const result = contentsOf(machine.stack[machine.sp - 1]);
+      if (result) variables.push({ name: '‹result›', type: machine.inferType(result), slot: slot(result) });
+    }
+    if (i === 0 && variables.length === 0) continue; // a top-level item on its own
     const loc = (isLast && machine.currentStep?.loc) || (frame.native ? undefined : locationAt(frame.code, frame.pc));
     frames.push({ name: frame.code.name, line: loc?.line, variables });
   }

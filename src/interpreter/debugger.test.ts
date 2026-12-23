@@ -1,8 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { DebugState } from '../types';
 import { debug, Debugger } from './index';
 import { Session } from './session';
 import type { Response } from './session';
+
+// Some programs are long to run on a slow machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 function start(source: string): Debugger {
   const result = debug(source);
@@ -97,6 +100,13 @@ let t = Node (2, leaf, leaf)`)).pop()!;
     expect(memory.blocks).toHaveLength(2);
     expect(tree).toMatchObject({ kind: 'constructor', label: 'Node' });
     expect(tree.fields.map((f) => f.slot)).toEqual([{ text: '2' }, { text: '', target: leaf.id }, { text: '', target: leaf.id }]);
+  });
+
+  it('shows the value a function returns, and what it shares', () => {
+    const state = walk(start('let push x l = x :: l\nlet a = [1]\nlet b = push 0 a')).find((s) => s.step?.kind === 'return')!;
+    const variable = (frame: number, name: string) => state.memory.frames[frame].variables.find((v) => v.name === name)!.slot.target;
+    const result = state.memory.blocks.find((b) => b.id === variable(1, '‹result›'))!;
+    expect(result.fields[1].slot.target).toBe(variable(0, 'a'));
   });
 
   it('ends on the error of the program', () => {

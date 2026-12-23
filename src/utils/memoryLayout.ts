@@ -60,6 +60,7 @@ const STRUCTURE_GAP = 16;
 const FRAME_GAP = 12;
 const COLUMN_GAP = 40;
 const MARGIN = 10;
+const RETURN_MARGIN = 44;
 const MAX_VARIABLE_TEXT = 24;
 
 const textWidth = (text: string) => text.length * CHAR_WIDTH;
@@ -258,8 +259,14 @@ export function layoutMemory(memory: MemoryState): MemoryLayout {
     });
   }
 
+  // Leave room for the arrows that go around by the right.
+  const hasReturns = blocks.some((b) => b.fields.some((f) => {
+    const target = f.slot.target !== undefined ? placed.get(f.slot.target) : undefined;
+    return target !== undefined && target.y + target.height < b.y;
+  }));
+
   return {
-    width: Math.ceil(right + MARGIN), height: Math.ceil(bottom + MARGIN),
+    width: Math.ceil(right + (hasReturns ? RETURN_MARGIN : MARGIN)), height: Math.ceil(bottom + MARGIN),
     frames, blocks, edges,
   };
 }
@@ -296,7 +303,20 @@ function sideways(x: number, y: number, target: PlacedBlock): string {
     const bend = Math.max(10, (endX - x) / 2);
     return `M ${r(x)} ${r(y)} C ${r(x + bend)} ${r(y)}, ${r(endX - bend)} ${r(endY)}, ${r(endX)} ${r(endY)}`;
   }
-  // Backwards: go around, above both ends.
+  if (target.y + target.height < y - 8) {
+    if (target.kind === 'cons') {
+      // The right of a cell is taken by the arrow to the next one.
+      const middle = target.x + target.width / 2;
+      const bottom = target.y + target.height + 2;
+      const bend = Math.max(12, (y - bottom) / 2);
+      return `M ${r(x)} ${r(y)} C ${r(x)} ${r(y - bend)}, ${r(middle)} ${r(bottom + bend)}, ${r(middle)} ${r(bottom)}`;
+    }
+    // Up to a block drawn earlier: go around by the right.
+    const side = target.x + target.width + 2;
+    const bulge = Math.max(x, side) + 24 + (y - endY) * 0.12;
+    return `M ${r(x)} ${r(y)} C ${r(bulge)} ${r(y)}, ${r(bulge)} ${r(endY)}, ${r(side)} ${r(endY)}`;
+  }
+  // Backwards on the same row: go around, above both ends.
   const top = Math.min(y, target.y) - 18;
   const middle = target.x + target.width / 2;
   return `M ${r(x)} ${r(y)} C ${r(x + 18)} ${r(top)}, ${r(middle)} ${r(top)}, ${r(middle)} ${r(target.y - 2)}`;

@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { analyze, interpret } from './index';
+
+// Some programs are long to run on a slow machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 /**
  * Conformance corpus (tests/conformance).

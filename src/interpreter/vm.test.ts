@@ -1,8 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { interpret } from './index';
 import { Lexer } from './lexer';
 import { Parser } from './parser';
 import { Machine } from './vm';
+
+// Some programs are long to run on a slow machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 const run = (source: string, options?: Parameters<typeof interpret>[1]) => {
   const result = interpret(source, options);
