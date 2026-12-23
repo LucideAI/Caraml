@@ -37,6 +37,10 @@ All notable changes to Caraml are documented here. The project follows semantic 
 - `a.field <- v` assigns the field instead of being read as a comparison.
 - Built-in failures (`List.hd []`, division by zero, out-of-bounds access) raise OCaml exceptions that `try ... with` can catch.
 
+### Security
+
+- Updated DOMPurify, body-parser, proxy-addr, and React Router (now version 7) for published vulnerabilities.
+
 ## [1.0.0] - 2026-07-18
 
 ### Added
