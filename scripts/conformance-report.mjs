@@ -22,15 +22,31 @@ function score(group) {
   return { total: cases.length, passing: cases.length - failing.length, failing };
 }
 
-const accept = score('accept');
-const reject = score('reject');
-const percent = (s) => `${Math.round((100 * s.passing) / s.total)}%`;
+/** Counts the `val x : t` lines of the types corpus rather than its files. */
+function countTypes() {
+  const files = score('types');
+  const lines = (id) => readFileSync(join(root, `${id}.expected`), 'utf8').split('\n').filter(Boolean).length;
+  const all = readdirSync(join(root, 'types')).filter((f) => f.endsWith('.ml')).map((f) => `types/${f.slice(0, -3)}`);
+  const total = all.reduce((sum, id) => sum + lines(id), 0);
+  const failed = files.failing.reduce((sum, id) => sum + lines(id), 0);
+  return { total, passing: total - failed, failing: files.failing };
+}
 
-console.log(`Valid programs with the expected output: ${accept.passing}/${accept.total} (${percent(accept)})`);
-console.log(`Ill-typed programs rejected:             ${reject.passing}/${reject.total} (${percent(reject)})`);
-if (known.length > 0) {
+const groups = [
+  { ...score('accept'), label: 'Valid programs with the expected output', summary: 'Valid programs, output identical to `ocaml`' },
+  { ...countTypes(), label: 'Inferred types identical to OCaml', summary: 'Inferred types of top-level values, identical to `ocaml`' },
+  { ...score('reject'), label: 'Ill-typed programs rejected', summary: 'Ill-typed programs, rejected by the type checker' },
+];
+const percent = (s) => `${Math.round((100 * s.passing) / s.total)}%`;
+const width = Math.max(...groups.map((g) => g.label.length)) + 1;
+
+for (const g of groups) {
+  console.log(`${`${g.label}:`.padEnd(width + 1)}${g.passing}/${g.total} (${percent(g)})`);
+}
+const failing = groups.flatMap((g) => g.failing);
+if (failing.length > 0) {
   console.log('\nNot passing yet:');
-  for (const id of [...accept.failing, ...reject.failing]) console.log(`  ${id}`);
+  for (const id of failing) console.log(`  ${id}`);
 }
 
 if (process.env.GITHUB_STEP_SUMMARY) {
@@ -40,8 +56,7 @@ if (process.env.GITHUB_STEP_SUMMARY) {
     '',
     '| Corpus | Passing | Not passing yet |',
     '| --- | --- | --- |',
-    `| Valid programs, output identical to \`ocaml\` | **${accept.passing}/${accept.total}** (${percent(accept)}) | ${list(accept.failing)} |`,
-    `| Ill-typed programs, reported as errors | **${reject.passing}/${reject.total}** (${percent(reject)}) | ${list(reject.failing)} |`,
+    ...groups.map((g) => `| ${g.summary} | **${g.passing}/${g.total}** (${percent(g)}) | ${list(g.failing)} |`),
     '',
   ].join('\n'));
 }

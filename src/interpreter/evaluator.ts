@@ -11,6 +11,7 @@ import { displayValue } from './display';
 import { typeDefBodyToString, typeDefHead, typeDefToString, typeToString } from './format';
 import { installStdlib } from './stdlib';
 import type { Runtime } from './stdlib';
+import type { ItemTypes, TypeCheckResult } from './typechecker';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // OCaml Evaluator
@@ -40,7 +41,7 @@ type TailExprKind =
 type OtherExpr = Exclude<Expr, { kind: TailExprKind }>;
 type HeapValue = VRef | VArray | VHashtbl;
 /** A line of the toplevel summary: either a bound value or fixed text (types, modules). */
-interface DeclaredValue { name: string; type: string; text: string; value?: Value }
+interface DeclaredValue { name: string; type: string; text: string; value?: Value; staticType?: string }
 
 /** Parameter name used by the `function` desugaring; hidden from the memory view. */
 const HIDDEN_NAME = 'function';
@@ -72,6 +73,9 @@ export class Evaluator implements Runtime {
   /** Location of the innermost application, to place errors raised by built-ins. */
   private lastLoc: Loc = NO_LOC;
   private declaredValues: DeclaredValue[] = [];
+  /** Types inferred by the static checker, when it ran. */
+  private staticTypes: TypeCheckResult | undefined;
+  private itemTypes: ItemTypes | undefined;
 
   constructor(options?: EvaluatorOptions) {
     this.maxRecursionDepth = options?.maxRecursionDepth ?? 5_000;
@@ -84,7 +88,11 @@ export class Evaluator implements Runtime {
     this.constructorIndex.set('None', 0).set('Some', 1);
   }
 
-  evaluate(items: TopLevel[]): {
+  /**
+   * Runs a program. When `types` is given, the types shown for values are the
+   * ones inferred statically; otherwise they are read off the runtime values.
+   */
+  evaluate(items: TopLevel[], types?: TypeCheckResult): {
     output: string;
     values: { name: string; type: string; value: string }[];
     memoryState: MemoryState;
@@ -95,25 +103,26 @@ export class Evaluator implements Runtime {
     this.callStack = [];
     this.stepCount = 0;
     this.startTime = Date.now();
+    this.staticTypes = types;
 
     const errors: { line: number; column: number; message: string }[] = [];
 
-    for (const item of items) {
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index];
       try {
         this.callStack.length = 0;
+        this.itemTypes = types?.items[index];
         this.env = this.evalItem(item, this.env, true);
       } catch (e: unknown) {
-        const error = this.describeError(e);
-        errors.push(error);
-        this.output.push(error.message);
+        errors.push(this.describeError(e));
         break;
       }
     }
 
     // Values are displayed in their final state, so mutations to refs show up.
-    const values = this.declaredValues.map(({ name, type, text, value }) => (
+    const values = this.declaredValues.map(({ name, type, text, value, staticType }) => (
       value
-        ? { name, type: this.inferType(value), value: displayValue(value) }
+        ? { name, type: staticType ?? this.inferType(value), value: displayValue(value) }
         : { name, type, value: text }
     ));
 
@@ -191,9 +200,12 @@ export class Evaluator implements Runtime {
         const target = names.some((name) => env.bindings.has(name)) ? env.extend(env.name) : env;
         this.bindAll(item.rec, item.bindings, env, target);
         if (topLevel) {
+          const types = this.itemTypes?.kind === 'values' ? this.itemTypes.types : undefined;
           for (const name of names) {
             const shown = isLetter(name.charCodeAt(0)) ? name : `( ${name} )`;
-            this.declaredValues.push({ name: shown, type: '', text: '', value: target.get(name) });
+            this.declaredValues.push({
+              name: shown, type: '', text: '', value: target.get(name), staticType: types?.get(name),
+            });
           }
         }
         return target;
@@ -236,7 +248,10 @@ export class Evaluator implements Runtime {
         return env;
       default: {
         const result = this.eval(item, env);
-        if (topLevel && result.tag !== 'unit') this.declaredValues.push({ name: '-', type: '', text: '', value: result });
+        if (topLevel && result.tag !== 'unit') {
+          const staticType = this.itemTypes?.kind === 'expr' ? this.itemTypes.type : undefined;
+          this.declaredValues.push({ name: '-', type: '', text: '', value: result, staticType });
+        }
         return env;
       }
     }
@@ -1008,8 +1023,9 @@ export class Evaluator implements Runtime {
   }
 
   // ── Types of runtime values ─────────────────────────────────────────────
-  // Until the static type checker lands, types shown in the UI are read off
-  // the runtime values, so functions and empty containers stay imprecise.
+  // Top-level values are shown with their statically inferred type. This
+  // reads a type off a runtime value for what the checker does not describe:
+  // heap cells, the locals of stack frames, and error messages.
   inferType(val: Value): string {
     const wrap = (v: Value) => {
       const type = this.inferType(v);
@@ -1035,16 +1051,16 @@ export class Evaluator implements Runtime {
 
   // ── Memory state ────────────────────────────────────────────────────────
   getMemoryState(): MemoryState {
-    const describe = (bindings: Map<string, Value>): VariableInfo[] => {
+    const describe = (bindings: Map<string, Value>, types?: Map<string, string>): VariableInfo[] => {
       const vars: VariableInfo[] = [];
       for (const [name, val] of bindings) {
         if (name === HIDDEN_NAME || this.stdlib.get(name) === val) continue;
-        vars.push({ name, value: displayValue(val), type: this.inferType(val) });
+        vars.push({ name, value: displayValue(val), type: types?.get(name) ?? this.inferType(val) });
       }
       return vars;
     };
 
-    const globalVars = describe(this.env.allBindings());
+    const globalVars = describe(this.env.allBindings(), this.staticTypes?.globals);
     const stack: StackFrameType[] = [];
     if (globalVars.length > 0) stack.push({ name: 'Global', variables: globalVars });
 

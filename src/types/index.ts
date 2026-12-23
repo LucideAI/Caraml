@@ -78,10 +78,21 @@ export interface MemoryState {
   typeDefinitions: { name: string; definition: string }[];
 }
 
+/** A message attached to a span of the source. Lines and columns are 1-based; the end is exclusive. */
+export interface Diagnostic {
+  line: number;
+  column: number;
+  endLine?: number;
+  endColumn?: number;
+  message: string;
+}
+
 export interface ExecutionResult {
   output: string;
   values: { name: string; type: string; value: string }[];
-  errors: { line: number; column: number; message: string }[];
+  errors: Diagnostic[];
+  /** Compiler warnings, such as a non-exhaustive pattern matching. */
+  warnings?: Diagnostic[];
   memoryState: MemoryState;
   executionTimeMs: number;
   /** Where the code actually ran: native OCaml on the server, or the in-browser interpreter. */

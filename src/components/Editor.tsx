@@ -5,9 +5,44 @@ import { monaco as monacoApi } from '../editor/monacoSetup';
 import { useStore } from '../store';
 import { api } from '../services/api';
 import { registerOcamlLanguage } from '../editor/registerOcaml';
+import { analyze } from '../interpreter';
+import type { Analysis } from '../interpreter';
+import type { Diagnostic } from '../types';
 
 // Re-export for backward compatibility
 export { registerOcamlLanguage } from '../editor/registerOcaml';
+
+/** Owner of the markers produced by the in-browser type checker and interpreter. */
+const MARKER_OWNER = 'ocaml';
+
+function toMarker(diagnostic: Diagnostic, severity: number): editor.IMarkerData {
+  const line = diagnostic.line || 1;
+  return {
+    severity,
+    startLineNumber: line,
+    startColumn: diagnostic.column || 1,
+    endLineNumber: diagnostic.endLine || line,
+    endColumn: diagnostic.endColumn || 1000,
+    message: diagnostic.message,
+  };
+}
+
+function toMarkers(errors: Diagnostic[], warnings: Diagnostic[] = []): editor.IMarkerData[] {
+  return [
+    ...errors.map((e) => toMarker(e, monacoApi.MarkerSeverity.Error)),
+    ...warnings.map((w) => toMarker(w, monacoApi.MarkerSeverity.Warning)),
+  ];
+}
+
+/** The analysis of the last source seen, so hovering does not re-check unchanged code. */
+let lastAnalysis: { code: string; analysis: Analysis } | null = null;
+
+function analyzeCached(code: string): Analysis {
+  if (lastAnalysis?.code !== code) lastAnalysis = { code, analysis: analyze(code) };
+  return lastAnalysis.analysis;
+}
+
+const isOcamlFile = (filename: string) => /\.mli?$/.test(filename);
 
 interface EditorProps {
   onRun?: () => void;
@@ -49,11 +84,20 @@ export function Editor({ onRun }: EditorProps) {
       run: () => useStore.getState().saveProject(),
     });
 
-    // Register Merlin hover provider for type info
+    // Hover shows the type under the cursor: from Merlin when a backend
+    // provides it, otherwise from the in-browser type checker.
     monaco.languages.registerHoverProvider('ocaml', {
       provideHover: async (model: any, position: any) => {
         const caps = useStore.getState().capabilities;
-        if (!caps.merlin) return null;
+        if (!caps.merlin) {
+          if (!isOcamlFile(useStore.getState().activeFile)) return null;
+          const found = analyzeCached(model.getValue()).typeAt(position.lineNumber, position.column);
+          if (!found) return null;
+          return {
+            range: new monaco.Range(found.loc.line, found.loc.column, found.loc.endLine, found.loc.endColumn),
+            contents: [{ value: '```ocaml\n' + found.type + '\n```' }],
+          };
+        }
         try {
           const code = model.getValue();
           const result = await api.merlinType(code, { line: position.lineNumber, column: position.column - 1 });
@@ -67,15 +111,22 @@ export function Editor({ onRun }: EditorProps) {
       },
     });
 
-    // Debounced Merlin error checking
+    // Debounced error checking while typing: Merlin when available, otherwise
+    // the in-browser type checker.
     let merlinTimer: ReturnType<typeof setTimeout> | null = null;
     editor.onDidChangeModelContent(() => {
       if (merlinTimer) clearTimeout(merlinTimer);
       merlinTimer = setTimeout(async () => {
         const caps = useStore.getState().capabilities;
-        if (!caps.merlin) return;
         const model = editor.getModel();
         if (!model) return;
+        if (!caps.merlin) {
+          const analysis = isOcamlFile(useStore.getState().activeFile) ? analyzeCached(model.getValue()) : null;
+          monaco.editor.setModelMarkers(
+            model, MARKER_OWNER, analysis ? toMarkers(analysis.errors, analysis.warnings) : [],
+          );
+          return;
+        }
         try {
           const result = await api.merlinErrors(model.getValue());
           if (result.backend && result.errors.length > 0) {
@@ -95,7 +146,7 @@ export function Editor({ onRun }: EditorProps) {
         } catch {
           // Merlin error check failed silently
         }
-      }, 1000); // 1 second debounce
+      }, useStore.getState().capabilities.merlin ? 1000 : 400);
     });
 
     editor.focus();
@@ -108,19 +159,11 @@ export function Editor({ onRun }: EditorProps) {
     const model = editorRef.current.getModel();
     if (!model) return;
 
-    if (executionResult?.errors && executionResult.errors.length > 0) {
-      const markers = executionResult.errors.map((err) => ({
-        severity: monacoApi.MarkerSeverity.Error,
-        startLineNumber: err.line || 1,
-        startColumn: err.column || 1,
-        endLineNumber: err.line || 1,
-        endColumn: 1000,
-        message: err.message,
-      }));
-      monacoApi.editor.setModelMarkers(model, 'ocaml', markers);
-    } else {
-      monacoApi.editor.setModelMarkers(model, 'ocaml', []);
-    }
+    monacoApi.editor.setModelMarkers(
+      model,
+      MARKER_OWNER,
+      executionResult ? toMarkers(executionResult.errors ?? [], executionResult.warnings) : [],
+    );
   }, [executionResult]);
 
   const handleChange = useCallback((value: string | undefined) => {

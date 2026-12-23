@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { interpret } from './index';
+import { analyze, interpret } from './index';
 
 /**
  * Conformance corpus (tests/conformance).
  *
  *   accept/NAME.ml + NAME.expected   valid OCaml; stdout must match exactly
- *   reject/NAME.ml                   ill-typed OCaml; must be reported as an error
+ *   types/NAME.ml + NAME.expected    valid OCaml; the inferred type of every
+ *                                    top-level value must match (`val x : t`)
+ *   reject/NAME.ml                   ill-typed OCaml; must be refused by the
+ *                                    type checker
  *   known-failures.txt               cases the interpreter does not pass yet
  *
  * The list of known failures is a ratchet: a listed case that starts passing
@@ -15,7 +18,7 @@ import { interpret } from './index';
 const sources = import.meta.glob('../../tests/conformance/*/*.ml', {
   query: '?raw', import: 'default', eager: true,
 }) as Record<string, string>;
-const expectedOutputs = import.meta.glob('../../tests/conformance/accept/*.expected', {
+const expectedOutputs = import.meta.glob('../../tests/conformance/*/*.expected', {
   query: '?raw', import: 'default', eager: true,
 }) as Record<string, string>;
 const knownFailuresFile = import.meta.glob('../../tests/conformance/known-failures.txt', {
@@ -30,11 +33,11 @@ const knownFailures = new Set(
     .filter(Boolean),
 );
 
-interface Case { id: string; group: 'accept' | 'reject'; source: string; expected?: string }
+interface Case { id: string; group: 'accept' | 'types' | 'reject'; source: string; expected?: string }
 
 const cases: Case[] = Object.entries(sources)
   .map(([path, source]) => {
-    const [, group, name] = /\/(accept|reject)\/([^/]+)\.ml$/.exec(path)!;
+    const [, group, name] = /\/(accept|types|reject)\/([^/]+)\.ml$/.exec(path)!;
     const expected = expectedOutputs[path.replace(/\.ml$/, '.expected')];
     return { id: `${group}/${name}`, group: group as Case['group'], source, expected };
   })
@@ -42,14 +45,21 @@ const cases: Case[] = Object.entries(sources)
 
 /** Runs one case and returns a failure description, or null when it passes. */
 function failureOf(c: Case): string | null {
-  const result = interpret(c.source, { maxRecursionDepth: 10_000 });
   if (c.group === 'reject') {
-    return result.errors.length > 0 ? null : 'accepted an ill-typed program';
+    const { errors } = analyze(c.source);
+    return errors.length > 0 ? null : 'accepted an ill-typed program';
   }
+  const result = interpret(c.source, { maxRecursionDepth: 10_000 });
   if (c.expected === undefined) return 'missing .expected file';
   if (result.errors.length > 0) return result.errors[0].message;
-  if (result.output !== c.expected) {
-    return `wrong output\n  expected: ${JSON.stringify(c.expected)}\n  received: ${JSON.stringify(result.output)}`;
+  const received = c.group === 'accept'
+    ? result.output
+    : result.values
+      .filter((v) => v.type !== 'type' && v.type !== 'exception' && v.name !== '-')
+      .map((v) => `val ${v.name} : ${v.type}\n`)
+      .join('');
+  if (received !== c.expected) {
+    return `wrong ${c.group === 'accept' ? 'output' : 'types'}\n  expected: ${JSON.stringify(c.expected)}\n  received: ${JSON.stringify(received)}`;
   }
   return null;
 }

@@ -97,6 +97,11 @@ const EXPECTED: Record<string, PrintfArg['tag']> = {
 
 export class FormatError extends Error {}
 
+/** The types of the arguments a format string expects, in order. */
+export function formatArgumentTypes(format: string): PrintfArg['tag'][] {
+  return parseFormat(format).flatMap((piece) => (typeof piece === 'string' ? [] : [EXPECTED[piece.type]]));
+}
+
 /** Splits a format string into literal text and conversions. */
 export function parseFormat(format: string): FormatPiece[] {
   const pieces: FormatPiece[] = [];
@@ -213,7 +218,11 @@ export function typeDefBodyToString(body: TypeDefBody): string {
   switch (body.kind) {
     case 'variant':
       return body.constructors
-        .map((c) => (c.arg ? `${c.name} of ${typeToString(c.arg)}` : c.name))
+        .map((c) => {
+          if (!c.arg) return c.name;
+          const arg = typeToString(c.arg);
+          return `${c.name} of ${c.arg.kind === 'tarrow' ? `(${arg})` : arg}`;
+        })
         .join(' | ');
     case 'record':
       return `{ ${body.fields.map((f) => `${f.mutable ? 'mutable ' : ''}${f.name} : ${typeToString(f.type)}`).join('; ')} }`;

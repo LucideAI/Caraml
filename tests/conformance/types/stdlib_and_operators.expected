@@ -1,0 +1,25 @@
+val ( |>> ) : 'a -> ('a -> 'a) -> 'a
+val ( <+> ) : int * float -> int * float -> int * float
+val add : int -> int -> int
+val concat : string -> string -> string
+val eq : 'a -> 'a -> bool
+val lt : 'a -> 'a -> bool
+val sum : int list -> int
+val join : string list -> string
+val squares : int list -> int list
+val pairs : (int * string) list
+val lookup : 'a -> ('a * 'b) list -> 'b
+val sorted : '_weak1 list -> '_weak1 list
+val by_snd : ('a * 'b) list -> ('a * 'b) list
+val show : int -> string -> float -> string
+val log : string -> bool -> unit
+val chars : string -> char list
+val parse : string -> int option
+val safe_div : int -> int -> int option
+val pipeline : int -> float
+val first_or : 'a -> 'a list -> 'a
+val keys : ('a, 'b) Hashtbl.t -> 'a list
+val total : float array -> float
+val annotated : int -> (int -> 'a) -> 'a list
+val unit_fn : unit -> unit
+val ignore_all : 'a list -> unit

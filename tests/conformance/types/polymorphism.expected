@@ -1,0 +1,21 @@
+val id : 'a -> 'a
+val const : 'a -> 'b -> 'a
+val compose : ('a -> 'b) -> ('c -> 'a) -> 'c -> 'b
+val flip : ('a -> 'b -> 'c) -> 'b -> 'a -> 'c
+val twice : ('a -> 'a) -> 'a -> 'a
+val apply : ('a -> 'b) -> 'a -> 'b
+val pair : 'a -> 'b -> 'a * 'b
+val swap : 'a * 'b -> 'b * 'a
+val fst3 : 'a * 'b * 'c -> 'a
+val curry : ('a * 'b -> 'c) -> 'a -> 'b -> 'c
+val uncurry : ('a -> 'b -> 'c) -> 'a * 'b -> 'c
+val ids : int * string * bool
+val map : ('a -> 'b) -> 'a list -> 'b list
+val fold : ('a -> 'b -> 'a) -> 'a -> 'b list -> 'a
+val length : 'a list -> int
+val zip : 'a list -> 'b list -> ('a * 'b) list
+val even : int -> bool
+val odd : int -> bool
+val empty : 'a list
+val nested : int list list list
+val choose : bool -> 'a -> 'a -> 'a

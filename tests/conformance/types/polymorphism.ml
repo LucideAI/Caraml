@@ -1,0 +1,20 @@
+let id x = x
+let const x _ = x
+let compose f g x = f (g x)
+let flip f x y = f y x
+let twice f x = f (f x)
+let apply f x = f x
+let pair x y = (x, y)
+let swap (a, b) = (b, a)
+let fst3 (a, _, _) = a
+let curry f a b = f (a, b)
+let uncurry f (a, b) = f a b
+let ids = (id 1, id "one", id true)
+let rec map f = function [] -> [] | x :: t -> f x :: map f t
+let rec fold f acc = function [] -> acc | x :: t -> fold f (f acc x) t
+let rec length = function [] -> 0 | _ :: t -> 1 + length t
+let rec zip a b = match a, b with x :: xs, y :: ys -> (x, y) :: zip xs ys | _ -> []
+let rec even n = n = 0 || odd (n - 1) and odd n = n <> 0 && even (n - 1)
+let empty = []
+let nested = [[]; [[1]]]
+let choose b x y = if b then x else y

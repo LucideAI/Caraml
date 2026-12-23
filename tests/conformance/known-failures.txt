@@ -14,15 +14,3 @@ accept/int63
 
 # Non-tail recursion deeper than the JavaScript stack (tail calls are fine).
 accept/deep_recursion
-
-# Ill-typed programs: rejecting them needs the static type checker.
-reject/apply_non_function
-reject/condition_not_bool
-reject/heterogeneous_list
-reject/if_branches_differ
-reject/match_arms_differ
-reject/missing_record_field
-reject/occurs_check
-reject/unbound_in_dead_branch
-reject/unknown_constructor
-reject/wrong_argument_type

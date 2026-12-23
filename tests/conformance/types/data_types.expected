@@ -1,0 +1,20 @@
+val favorite : color
+val colors : color list
+val insert : 'a -> 'a tree -> 'a tree
+val to_list : 'a tree -> 'a list
+val depth : 'a tree -> int
+val numbers : int tree
+val words : string tree
+val leaf : 'a tree
+val either : ('a -> 'b) -> ('c -> 'b) -> ('a, 'c) either -> 'b
+val lefts : ('a, 'b) either list -> 'a list
+val origin : point
+val norm : point -> float
+val translate : point -> float -> point
+val make_counter : 'a -> 'a counter
+val bump : 'a counter -> 'a counter
+val label_of : 'a counter -> 'a
+val fail_at : int -> 'a
+val safe : ('a -> 'b) -> 'a -> ('b, string) result
+val option_map : ('a -> 'b) -> 'a option -> 'b option
+val default : 'a -> 'a option -> 'a

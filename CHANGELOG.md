@@ -6,6 +6,12 @@ All notable changes to Caraml are documented here. The project follows semantic 
 
 ### Added
 
+- Static type checker running in the browser: Hindley-Milner inference with let-polymorphism, the relaxed value restriction, variants, records, exceptions, modules, and typed `Printf` format strings. Ill-typed programs are refused with OCaml-style messages located on the faulty expression.
+- Warnings for non-exhaustive pattern matching (with an example of an unmatched value), unused match cases, and statements whose value is dropped.
+- Editor support without a backend: inferred types on hover and diagnostics while typing.
+- Conformance corpus for inferred types (`tests/conformance/types`), checked against `ocamlc -i` in CI.
+- Standard library: `Random`, `Sys.time`, `Printf.fprintf`, `stdout`/`flush`, and more `List` and `String` functions.
+
 - Conformance corpus (`tests/conformance`) with a score reported by `npm run conformance` and in CI, and a CI job that checks the expected outputs against the reference `ocaml`.
 - Parser support for `let rec ... and`, operator sections such as `( + )`, user-defined operators, `match a, b with`, pattern bindings (`let (a, b) = ...`), `as` and or-patterns, record patterns and `{ r with ... }`, mutable record fields, `s.[i]`, character ranges, type annotations, `assert`, and modules (`struct`, `open`, `M.(...)`).
 - Standard library: `compare`, `incr`, `decr`, `Printf.sprintf` with widths and precisions, `Hashtbl`, `Option`, `Buffer`, `Queue`, `Stack`, and many more `List`, `Array`, and `String` functions.
@@ -13,6 +19,8 @@ All notable changes to Caraml are documented here. The project follows semantic 
 
 ### Changed
 
+- The types shown in the console and the memory view are the statically inferred ones (`'a tree -> int`) instead of a guess from the runtime value.
+- An error is no longer printed twice in the console.
 - The interpreter's lexer, parser, and AST were rewritten; type expressions are parsed into an AST instead of being kept as strings.
 - Lists are immutable cons cells, so `x :: l` is O(1).
 - Calls in tail position no longer consume stack.

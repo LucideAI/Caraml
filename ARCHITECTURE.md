@@ -23,17 +23,31 @@ The interpreter under `src/interpreter/` is implemented specifically for Caraml:
 
 1. `lexer.ts` converts OCaml source into tokens that carry their full source span. Operators follow OCaml's longest-match rule, so user-defined operators such as `>>=` lex as one token.
 2. `parser.ts` is a recursive-descent parser. Infix operators are parsed by precedence climbing, with the precedence and associativity OCaml derives from an operator's first character. It produces a typed AST (`types.ts`) in which every node, pattern, and type expression records its location.
-3. `evaluator.ts` evaluates the AST in lexical environments and maintains the call stack, heap, and type definitions shown in the memory view. Tail positions are evaluated in a loop rather than by recursion, so tail-recursive OCaml functions run in constant JavaScript stack.
-4. `stdlib.ts` provides the supported part of the standard library (`List`, `Array`, `String`, `Char`, `Option`, `Hashtbl`, `Printf`, `Buffer`, `Queue`, `Stack`, and the core `Stdlib` functions).
-5. `format.ts` and `display.ts` reproduce OCaml's text output: float printing, `Printf` conversions, and the toplevel's notation for values and types.
+3. `typechecker.ts` infers the type of every expression before anything runs (see below).
+4. `evaluator.ts` evaluates the AST in lexical environments and maintains the call stack, heap, and type definitions shown in the memory view. Tail positions are evaluated in a loop rather than by recursion, so tail-recursive OCaml functions run in constant JavaScript stack.
+5. `stdlib.ts` provides the supported part of the standard library (`List`, `Array`, `String`, `Char`, `Option`, `Hashtbl`, `Printf`, `Buffer`, `Queue`, `Stack`, and the core `Stdlib` functions). Each built-in declares its OCaml type, which is the single source the type checker reads.
+6. `format.ts` and `display.ts` reproduce OCaml's text output: float printing, `Printf` conversions, and the toplevel's notation for values and types.
 
-Supported language: `let` and `let rec ... and`, pattern matching (or-patterns, `as`, guards, records, ranges), algebraic data types and records with mutable fields, references, arrays, loops, exceptions, user-defined operators, and modules (`struct`, `open`, local opens). Functors, labelled arguments, polymorphic variants, lazy values, objects, and static type checking are not implemented; integers are IEEE doubles rather than 63-bit integers.
+Supported language: `let` and `let rec ... and`, pattern matching (or-patterns, `as`, guards, records, ranges), algebraic data types and records with mutable fields, references, arrays, loops, exceptions, user-defined operators, and modules (`struct`, `open`, local opens). Functors, labelled arguments, polymorphic variants, lazy values, and objects are not implemented; module signatures are parsed but not checked; integers are IEEE doubles rather than 63-bit integers.
 
 Execution is bounded by a step limit, a wall-clock limit, and a configurable recursion depth. Non-tail recursion is also bounded by the JavaScript stack. Errors are returned as structured editor diagnostics with a line and column rather than thrown through the React tree.
 
+### Static type checker
+
+`typechecker.ts` implements Hindley-Milner inference by destructive unification (`typeRepr.ts`):
+
+- **Let-polymorphism with levels.** Each type variable records the depth of the `let` that created it; leaving a `let` generalizes the variables deeper than the current level, so the environment is never scanned.
+- **Value restriction.** Only syntactic values are fully generalized. For other bindings the checker applies the relaxed restriction: a variable is still generalized when it occurs only in covariant positions, which requires inferring the variance of every declared type. `List.rev []` gets `'a list`, `ref []` gets `'_weak1 list ref`.
+- **Declared types.** Variants, records (with mutable fields and type-directed field lookup), abbreviations, exceptions, and the types exported by modules. Redefining a type creates a distinct type.
+- **Format strings.** A string literal used where a `format` is expected is typed from its conversions, so `Printf.printf "%d %s"` has type `int -> string -> unit`.
+- **Pattern matching.** `exhaustiveness.ts` implements Maranget's usefulness algorithm to report non-exhaustive matches, with an example of an unmatched value, and unused cases.
+- **Errors.** A failed unification is undone before the message is built, so the types are printed as they were, in the wording OCaml uses, at the span of the faulty expression.
+
+Like the OCaml toplevel reading a file, the definitions before the first type error are executed and the error is reported afterwards. The same analysis backs the editor: types on hover and diagnostics while typing when no Merlin backend is available.
+
 ### Conformance corpus
 
-`tests/conformance` holds OCaml programs with the output expected from the reference implementation (`accept/`) and ill-typed programs that must be refused (`reject/`). `src/interpreter/conformance.test.ts` runs every case; `known-failures.txt` lists the cases that do not pass yet and acts as a ratchet. `scripts/conformance-oracle.mjs` replays the corpus through a real `ocaml` in CI, so the expected outputs describe OCaml rather than this interpreter.
+`tests/conformance` holds OCaml programs with the output expected from the reference implementation (`accept/`), programs with the expected type of each top-level value (`types/`), and ill-typed programs that must be refused (`reject/`). `src/interpreter/conformance.test.ts` runs every case; `known-failures.txt` lists the cases that do not pass yet and acts as a ratchet. `scripts/conformance-oracle.mjs` replays the corpus through a real `ocaml` and `ocamlc -i` in CI, so the expected outputs describe OCaml rather than this interpreter.
 
 ## Native toolchain
 

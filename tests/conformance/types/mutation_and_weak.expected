@@ -1,0 +1,15 @@
+val counter : int ref
+val next : unit -> int
+val cell : float list ref
+val table : (string, bool list) Hashtbl.t
+val fresh_ref : unit -> 'a list ref
+val reversed : 'a list
+val boxed : 'a option
+val weak_fn : '_weak1 list -> '_weak1 list
+val both : 'a list * '_weak2 list ref
+val arr : int array
+val matrix : float array array
+val swap_cells : 'a array -> int -> int -> unit
+val memo : ('a -> 'b) -> 'a -> 'b
+val queue : char Queue.t
+val buffer : Buffer.t

@@ -1,6 +1,6 @@
 import { useRef, useEffect, useState } from 'react';
 import { useStore } from '../store';
-import { Terminal, Trash2, Copy, Check, Clock, AlertCircle, CheckCircle2, Server, Cpu } from 'lucide-react';
+import { Terminal, Trash2, Copy, Check, Clock, AlertCircle, CheckCircle2, Server, Cpu, AlertTriangle } from 'lucide-react';
 
 export function Console() {
   const { executionResult, consoleFontSize } = useStore();
@@ -32,6 +32,9 @@ export function Console() {
         if (v.type === 'exception') return v.value;
         return `val ${v.name} : ${v.type} = ${v.value}`;
       }).join('\n') + '\n';
+    }
+    for (const diagnostic of [...(executionResult.warnings ?? []), ...(executionResult.errors ?? [])]) {
+      result += `${diagnostic.line > 0 ? `Line ${diagnostic.line}: ` : ''}${diagnostic.message}\n`;
     }
     return result;
   };
@@ -112,6 +115,19 @@ export function Console() {
                     <span className="text-emerald-400">{v.value}</span>
                   </>
                 )}
+              </div>
+            ))}
+
+            {/* Warnings */}
+            {executionResult.warnings?.map((warning, i) => (
+              <div key={`warning-${i}`} className="flex items-start gap-2 text-amber-400">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <div>
+                  {warning.line > 0 && (
+                    <span className="text-amber-500 text-xs">Line {warning.line}: </span>
+                  )}
+                  <span>{warning.message}</span>
+                </div>
               </div>
             ))}
 

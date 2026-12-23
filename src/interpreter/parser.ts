@@ -100,6 +100,13 @@ export class Parser {
     return this.parseStructure(() => this.cur().type === 'EOF');
   }
 
+  /** Parses a standalone type expression, such as a standard-library signature. */
+  parseTypeExpr(): TypeExpr {
+    const type = this.parseType();
+    if (this.cur().type !== 'EOF') this.unexpected('the end of the type');
+    return type;
+  }
+
   // ── Token helpers ───────────────────────────────────────────────────────
   private cur(): Token { return this.tokens[this.pos]; }
   private peekTok(offset: number): Token {
@@ -743,6 +750,18 @@ export class Parser {
   private parseCapitalized(): Expr {
     const start = this.cur();
     const path = [this.advance().value];
+    // `Stdlib.compare` is `compare`: the initially opened module adds no prefix.
+    if (path[0] === 'Stdlib' && this.isSym('.')) {
+      const next = this.peekTok(1);
+      if (next.type === 'IDENT') {
+        this.advance(); this.advance();
+        return { kind: 'var', name: next.value, loc: this.locFrom(start) };
+      }
+      if (next.type === 'UIDENT') {
+        this.advance();
+        return this.parseCapitalized();
+      }
+    }
     while (this.isSym('.')) {
       const next = this.peekTok(1);
       if (next.type === 'UIDENT') {

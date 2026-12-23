@@ -20,6 +20,7 @@ Write, run, inspect, learn, and share OCaml code with a custom TypeScript interp
 ## Why Caraml stands out
 
 - **Interpreter engineering:** a purpose-built OCaml lexer, parser, AST evaluator, standard-library subset, and structured diagnostics written in TypeScript.
+- **Static type inference in the browser:** a Hindley-Milner type checker with let-polymorphism, the relaxed value restriction, algebraic data types, records, and exhaustiveness checking of pattern matching. Types appear on hover and errors are underlined as you type, without any backend.
 - **Two execution modes:** instant browser execution everywhere, plus official OCaml, Merlin, and OCamlFormat tooling when a trusted backend is available.
 - **Runtime visibility:** inspect lexical environments, stack frames, heap objects, references, arrays, and user-defined types after execution.
 - **Complete product workflow:** authentication, multi-file projects, autosave, public sharing, forking, responsive layouts, and persisted preferences.
@@ -81,19 +82,20 @@ The CI matrix validates Node.js 20 and 22 on Linux and Windows.
 
 ## OCaml conformance
 
-The browser interpreter is measured against a corpus of small OCaml programs in [`tests/conformance`](tests/conformance). Each valid program comes with the exact output printed by the reference `ocaml` toplevel; each ill-typed program must be reported as an error.
+The browser interpreter is measured against a corpus of small OCaml programs in [`tests/conformance`](tests/conformance), in three parts:
 
-| Corpus | Passing |
-| --- | --- |
-| Valid programs, output identical to `ocaml` | 57 / 64 |
-| Ill-typed programs, reported as errors | 4 / 14 |
+| Corpus | What must match the reference `ocaml` | Passing |
+| --- | --- | --- |
+| `accept/` | The exact output of each valid program | 57 / 64 programs |
+| `types/` | The inferred type of every top-level value | 81 / 81 values |
+| `reject/` | Each ill-typed program is refused before it runs | 32 / 32 programs |
 
 ```bash
 npm run conformance          # run the corpus and print the score
-npm run conformance:oracle   # check the expected outputs against a local `ocaml`
+npm run conformance:oracle   # check the corpus against a local `ocaml` and `ocamlc`
 ```
 
-The cases that do not pass yet are listed, with the reason, in [`known-failures.txt`](tests/conformance/known-failures.txt): functors, labelled arguments, polymorphic variants, lazy values, 63-bit integer overflow, and non-tail recursion deeper than the JavaScript stack. Ill-typed programs are only caught when the faulty code runs, because the interpreter has no static type checker yet. The list is a ratchet: the test suite fails when a listed case starts passing, so it can only shrink.
+The cases that do not pass yet are listed, with the reason, in [`known-failures.txt`](tests/conformance/known-failures.txt): functors, labelled arguments, polymorphic variants, lazy values, 63-bit integer overflow, and non-tail recursion deeper than the JavaScript stack. The list is a ratchet: the test suite fails when a listed case starts passing, so it can only shrink.
 
 ## Docker deployment
 

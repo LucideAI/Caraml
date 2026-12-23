@@ -1,5 +1,5 @@
-import { FALSE, NIL, TRUE, UNIT, listFromArray, listToArray } from './types';
-import type { Environment, Value, VArray, VBuiltin, VHashtbl, VList, VRef } from './types';
+import { Environment, FALSE, NIL, TRUE, UNIT, listFromArray, listToArray } from './types';
+import type { Value, VArray, VBuiltin, VHashtbl, VList, VRef } from './types';
 import {
   FormatError, countFormatArgs, escapeString, parseFormat, renderFormat, stringOfFloat,
 } from './format';
@@ -38,13 +38,26 @@ const pair = (a: Value, b: Value): Value => ({ tag: 'tuple', elements: [a, b] })
 const some = (value: Value): Value => ({ tag: 'constructor', name: 'Some', value });
 const NONE: Value = { tag: 'constructor', name: 'None' };
 
-export function installStdlib(env: Environment, rt: Runtime): void {
+/**
+ * Binds the standard library in `env` and returns the OCaml type of every
+ * binding, which is what the type checker reads.
+ */
+export function installStdlib(env: Environment, rt: Runtime): Map<string, string> {
+  const types = new Map<string, string>();
   const builtin = (type: string, arity: number, fn: (args: Value[]) => Value): VBuiltin =>
     ({ tag: 'builtin', name: type, arity, fn, applied: [] });
   const def = (name: string, type: string, arity: number, fn: (args: Value[]) => Value): void => {
     env.set(name, builtin(type, arity, fn));
+    types.set(name, type);
   };
-  const alias = (name: string, target: string): void => { env.set(name, env.get(target)!); };
+  const constant = (name: string, type: string, value: Value): void => {
+    env.set(name, value);
+    types.set(name, type);
+  };
+  const alias = (name: string, target: string): void => {
+    env.set(name, env.get(target)!);
+    types.set(name, types.get(target)!);
+  };
 
   // ── Argument checks ─────────────────────────────────────────────────────
   // There is no static type checker yet, so built-ins check their arguments.
@@ -136,6 +149,14 @@ export function installStdlib(env: Environment, rt: Runtime): void {
       const count = countFormatArgs(pieces);
       return count === 0 ? finish([]) : builtin(type, count, finish);
     });
+  // Output channels all write to the console.
+  constant('stdout', 'out_channel', { tag: 'constructor', name: '<stdout>' });
+  constant('stderr', 'out_channel', { tag: 'constructor', name: '<stderr>' });
+  def('flush', 'out_channel -> unit', 1, () => UNIT);
+  def('flush_all', 'unit -> unit', 1, () => UNIT);
+  def('output_string', 'out_channel -> string -> unit', 2, ([, s]) => (rt.print(toStr(s, 'output_string')), UNIT));
+  def('Printf.fprintf', "out_channel -> ('a, out_channel, unit) format -> 'a", 2, ([, format]) =>
+    rt.apply(env.get('Printf.printf')!, format));
   printf('Printf.printf', "('a, out_channel, unit) format -> 'a", (text) => (rt.print(text), UNIT));
   printf('Printf.eprintf', "('a, out_channel, unit) format -> 'a", (text) => (rt.print(text), UNIT));
   printf('Printf.sprintf', "('a, unit, string) format -> 'a", str);
@@ -188,15 +209,15 @@ export function installStdlib(env: Environment, rt: Runtime): void {
   });
 
   // ── Integers and floats ─────────────────────────────────────────────────
-  env.set('max_int', int(4611686018427387903));
-  env.set('min_int', int(-4611686018427387904));
-  env.set('max_float', float(Number.MAX_VALUE));
-  env.set('min_float', float(2.2250738585072014e-308));
-  env.set('epsilon_float', float(Number.EPSILON));
-  env.set('infinity', float(Infinity));
-  env.set('neg_infinity', float(-Infinity));
-  env.set('nan', float(NaN));
-  env.set('Float.pi', float(Math.PI));
+  constant('max_int', 'int', int(4611686018427387903));
+  constant('min_int', 'int', int(-4611686018427387904));
+  constant('max_float', 'float', float(Number.MAX_VALUE));
+  constant('min_float', 'float', float(2.2250738585072014e-308));
+  constant('epsilon_float', 'float', float(Number.EPSILON));
+  constant('infinity', 'float', float(Infinity));
+  constant('neg_infinity', 'float', float(-Infinity));
+  constant('nan', 'float', float(NaN));
+  constant('Float.pi', 'float', float(Math.PI));
 
   def('succ', 'int -> int', 1, ([n]) => int(toInt(n, 'succ') + 1));
   def('pred', 'int -> int', 1, ([n]) => int(toInt(n, 'pred') - 1));
@@ -250,16 +271,27 @@ export function installStdlib(env: Environment, rt: Runtime): void {
   alias('Int.mul', '*');
   alias('Int.div', '/');
   alias('Int.rem', 'mod');
-  for (const module of ['Int', 'Float', 'String', 'Char', 'Bool']) {
-    alias(`${module}.compare`, 'compare');
-    alias(`${module}.equal`, '=');
+  for (const [module, type] of [['Int', 'int'], ['Float', 'float'], ['String', 'string'], ['Char', 'char'], ['Bool', 'bool']]) {
+    def(`${module}.compare`, `${type} -> ${type} -> int`, 2, ([a, b]) => int(rt.compare(a, b)));
+    def(`${module}.equal`, `${type} -> ${type} -> bool`, 2, ([a, b]) => bool(rt.compare(a, b, true) === 0));
   }
-  alias('Int.min', 'min');
-  alias('Int.max', 'max');
-  alias('Float.min', 'min');
-  alias('Float.max', 'max');
+  def('Int.min', 'int -> int -> int', 2, ([a, b]) => (rt.compare(a, b) <= 0 ? a : b));
+  def('Int.max', 'int -> int -> int', 2, ([a, b]) => (rt.compare(a, b) >= 0 ? a : b));
+  def('Float.min', 'float -> float -> float', 2, ([a, b]) => (rt.compare(a, b) <= 0 ? a : b));
+  def('Float.max', 'float -> float -> float', 2, ([a, b]) => (rt.compare(a, b) >= 0 ? a : b));
   alias('Bool.to_string', 'string_of_bool');
   alias('Bool.not', 'not');
+  // ── Random and Sys ──────────────────────────────────────────────────────
+  def('Random.self_init', 'unit -> unit', 1, () => UNIT);
+  def('Random.init', 'int -> unit', 1, () => UNIT);
+  def('Random.int', 'int -> int', 1, ([n]) => {
+    const bound = toInt(n, 'Random.int');
+    return bound <= 0 ? invalidArg('Random.int') : int(Math.floor(Math.random() * bound));
+  });
+  def('Random.float', 'float -> float', 1, ([x]) => float(Math.random() * toFloat(x, 'Random.float')));
+  def('Random.bool', 'unit -> bool', 1, () => bool(Math.random() < 0.5));
+  def('Sys.time', 'unit -> float', 1, () => float(performance.now() / 1000));
+
   def('Fun.id', "'a -> 'a", 1, ([x]) => x);
   def('Fun.const', "'a -> 'b -> 'a", 2, ([x]) => x);
   def('Fun.flip', "('a -> 'b -> 'c) -> 'b -> 'a -> 'c", 3, ([f, a, b]) => rt.apply(f, b, a));
@@ -271,7 +303,7 @@ export function installStdlib(env: Environment, rt: Runtime): void {
     return v.value;
   };
   def('Option.some', "'a -> 'a option", 1, ([v]) => some(v));
-  env.set('Option.none', NONE);
+  constant('Option.none', "'a option", NONE);
   def('Option.get', "'a option -> 'a", 1, ([o]) => optionOf(o, 'Option.get') ?? invalidArg('option is None'));
   def('Option.is_some', "'a option -> bool", 1, ([o]) => bool(optionOf(o, 'Option.is_some') !== undefined));
   def('Option.is_none', "'a option -> bool", 1, ([o]) => bool(optionOf(o, 'Option.is_none') === undefined));
@@ -377,6 +409,10 @@ export function installStdlib(env: Environment, rt: Runtime): void {
   });
   def('List.fold_left2', "('acc -> 'a -> 'b -> 'acc) -> 'acc -> 'a list -> 'b list -> 'acc", 4, ([f, init, a, b]) =>
     zip(a, b, 'List.fold_left2').reduce((acc, [x, y]) => rt.apply(f, acc, x, y), init));
+  def('List.for_all2', "('a -> 'b -> bool) -> 'a list -> 'b list -> bool", 3, ([f, a, b]) =>
+    bool(zip(a, b, 'List.for_all2').every(([x, y]) => test(f, x, y))));
+  def('List.exists2', "('a -> 'b -> bool) -> 'a list -> 'b list -> bool", 3, ([f, a, b]) =>
+    bool(zip(a, b, 'List.exists2').some(([x, y]) => test(f, x, y))));
   def('List.combine', "'a list -> 'b list -> ('a * 'b) list", 2, ([a, b]) =>
     listFromArray(zip(a, b, 'List.combine').map(([x, y]) => pair(x, y))));
   def('List.split', "('a * 'b) list -> 'a list * 'b list", 1, ([l]) => {
@@ -398,6 +434,14 @@ export function installStdlib(env: Environment, rt: Runtime): void {
     const found = toList(l, 'List.find_opt').find((x) => test(f, x));
     return found === undefined ? NONE : some(found);
   });
+  def('List.find_map', "('a -> 'b option) -> 'a list -> 'b option", 2, ([f, l]) => {
+    for (const x of toList(l, 'List.find_map')) {
+      const result = rt.apply(f, x);
+      if (optionOf(result, 'List.find_map') !== undefined) return result;
+    }
+    return NONE;
+  });
+  def('List.is_empty', "'a list -> bool", 1, ([l]) => bool(isList(l, 'List.is_empty').tag === 'nil'));
   def('List.exists', "('a -> bool) -> 'a list -> bool", 2, ([f, l]) => bool(toList(l, 'List.exists').some((x) => test(f, x))));
   def('List.for_all', "('a -> bool) -> 'a list -> bool", 2, ([f, l]) => bool(toList(l, 'List.for_all').every((x) => test(f, x))));
   def('List.mem', "'a -> 'a list -> bool", 2, ([x, l]) => bool(toList(l, 'List.mem').some((y) => rt.compare(x, y, true) === 0)));
@@ -488,11 +532,11 @@ export function installStdlib(env: Environment, rt: Runtime): void {
   });
   def('String.map', '(char -> char) -> string -> string', 2, ([f, s]) =>
     str(Array.from(toStr(s, 'String.map'), (c) => toChar(rt.apply(f, chr(c)), 'String.map')).join('')));
+  def('String.for_all', '(char -> bool) -> string -> bool', 2, ([f, s]) =>
+    bool(Array.from(toStr(s, 'String.for_all')).every((c) => test(f, chr(c)))));
+  def('String.exists', '(char -> bool) -> string -> bool', 2, ([f, s]) =>
+    bool(Array.from(toStr(s, 'String.exists')).some((c) => test(f, chr(c)))));
   def('String.to_list', 'string -> char list', 1, ([s]) => listFromArray(Array.from(toStr(s, 'String.to_list'), chr)));
-  def('String.starts_with', 'prefix:string -> string -> bool', 2, ([p, s]) =>
-    bool(toStr(s, 'String.starts_with').startsWith(toStr(p, 'String.starts_with'))));
-  def('String.ends_with', 'suffix:string -> string -> bool', 2, ([p, s]) =>
-    bool(toStr(s, 'String.ends_with').endsWith(toStr(p, 'String.ends_with'))));
 
   def('Char.code', 'char -> int', 1, ([c]) => int(toChar(c, 'Char.code').charCodeAt(0)));
   def('Char.chr', 'int -> char', 1, ([n]) => {
@@ -700,4 +744,20 @@ export function installStdlib(env: Environment, rt: Runtime): void {
   });
   def('Hashtbl.fold', "('a -> 'b -> 'acc -> 'acc) -> ('a, 'b) Hashtbl.t -> 'acc -> 'acc", 3, ([f, h, init]) =>
     bindings(h, 'Hashtbl.fold').reduce((acc, [k, v]) => rt.apply(f, k, v, acc), init));
+
+  return types;
+}
+
+let cachedSignatures: Map<string, string> | null = null;
+
+/** The OCaml type of every standard-library binding, by qualified name. */
+export function stdlibSignatures(): Map<string, string> {
+  if (!cachedSignatures) {
+    const unused = (): never => { throw new Error('The standard library is not running'); };
+    cachedSignatures = installStdlib(new Environment(), {
+      print: unused, raise: unused, fail: unused, allocRef: unused, allocArray: unused,
+      allocHashtbl: unused, display: unused, apply: unused, compare: unused, primitive: unused,
+    });
+  }
+  return cachedSignatures;
 }
